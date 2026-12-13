@@ -1,0 +1,219 @@
+using Jellyfin.Plugin.Janthina.Data;
+using Jellyfin.Plugin.Janthina.Models;
+using Xunit;
+
+namespace Jellyfin.Plugin.Janthina.Tests;
+
+public sealed class JanthinaStoreTests : IDisposable
+{
+    private readonly string _dbPath;
+    private readonly JanthinaStore _store;
+
+    public JanthinaStoreTests()
+    {
+        _dbPath = Path.Combine(Path.GetTempPath(), $"janthina_test_{Guid.NewGuid():N}.db");
+        _store = new JanthinaStore(_dbPath);
+    }
+
+    public void Dispose()
+    {
+        _store.Dispose();
+        if (File.Exists(_dbPath))
+        {
+            File.Delete(_dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task PodcastSync_IsolatesUsersAndResolvesLww()
+    {
+        var userA = Guid.NewGuid();
+        var userB = Guid.NewGuid();
+
+        await _store.MergePodcastSyncAsync(userA, new PodcastSyncRequest
+        {
+            SinceMs = 0,
+            Subscriptions =
+            [
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/a.xml",
+                    Title = "Show A",
+                    Author = "Host",
+                    AutoDownload = false,
+                    DefaultSpeed = 1.25,
+                    UpdatedAt = 1000
+                }
+            ],
+            EpisodeStates =
+            [
+                new EpisodeStateDto
+                {
+                    EpisodeId = "pod:1",
+                    Played = true,
+                    InboxState = -1,
+                    PositionMs = 45000,
+                    UpdatedAt = 1000
+                }
+            ]
+        });
+
+        // Stale update (older timestamp) must NOT overwrite newer row.
+        await _store.MergePodcastSyncAsync(userA, new PodcastSyncRequest
+        {
+            SinceMs = 0,
+            Subscriptions =
+            [
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/a.xml",
+                    Title = "Stale Title",
+                    Author = "Host",
+                    UpdatedAt = 500
+                }
+            ],
+            EpisodeStates =
+            [
+                new EpisodeStateDto
+                {
+                    EpisodeId = "pod:1",
+                    Played = false,
+                    InboxState = 0,
+                    PositionMs = 0,
+                    UpdatedAt = 500
+                }
+            ]
+        });
+
+        // Newer update MUST overwrite.
+        await _store.MergePodcastSyncAsync(userA, new PodcastSyncRequest
+        {
+            SinceMs = 0,
+            Subscriptions =
+            [
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/a.xml",
+                    Title = "Show A v2",
+                    Author = "Host",
+                    AutoDownload = true,
+                    DefaultSpeed = 1.5,
+                    UpdatedAt = 2000
+                }
+            ]
+        });
+
+        var resA = await _store.GetPodcastSyncAsync(userA, 0);
+        Assert.Single(resA.Subscriptions);
+        Assert.Equal("Show A v2", resA.Subscriptions[0].Title);
+        Assert.True(resA.Subscriptions[0].AutoDownload);
+        Assert.Equal(1.5, resA.Subscriptions[0].DefaultSpeed);
+        Assert.Single(resA.EpisodeStates);
+        Assert.True(resA.EpisodeStates[0].Played);
+        Assert.Equal(-1, resA.EpisodeStates[0].InboxState);
+        Assert.Equal(45000, resA.EpisodeStates[0].PositionMs);
+
+        // User B must be completely isolated.
+        var resB = await _store.GetPodcastSyncAsync(userB, 0);
+        Assert.Empty(resB.Subscriptions);
+        Assert.Empty(resB.EpisodeStates);
+
+        // Incremental sync returns only rows newer than sinceMs.
+        var deltaA = await _store.GetPodcastSyncAsync(userA, 1500);
+        Assert.Single(deltaA.Subscriptions);
+        Assert.Empty(deltaA.EpisodeStates);
+    }
+
+    [Fact]
+    public async Task PruneOldTombstones_DeletesOnlyExpiredDeletedSubscriptions()
+    {
+        var user = Guid.NewGuid();
+        const long dayMs = 24L * 60 * 60 * 1000;
+        const long now = 200 * dayMs;
+
+        await _store.MergePodcastSyncAsync(user, new PodcastSyncRequest
+        {
+            Subscriptions =
+            [
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/old-deleted.xml",
+                    Title = "Old Deleted",
+                    IsDeleted = true,
+                    UpdatedAt = now - 100 * dayMs
+                },
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/recent-deleted.xml",
+                    Title = "Recent Deleted",
+                    IsDeleted = true,
+                    UpdatedAt = now - 10 * dayMs
+                },
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/old-active.xml",
+                    Title = "Old Active",
+                    IsDeleted = false,
+                    UpdatedAt = now - 150 * dayMs
+                }
+            ]
+        });
+
+        var pruned = await _store.PruneOldTombstonesAsync(90, nowMsOverride: now);
+        Assert.Equal(1, pruned);
+
+        var remaining = await _store.GetPodcastSyncAsync(user, 0);
+        Assert.Equal(2, remaining.Subscriptions.Count);
+        Assert.DoesNotContain(remaining.Subscriptions, s => s.FeedUrl.EndsWith("old-deleted.xml", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Preferences_UseLwwAndIsolateUsers()
+    {
+        var userA = Guid.NewGuid();
+        var userB = Guid.NewGuid();
+
+        await _store.UpsertPreferencesAsync(userA, new UserPreferencesDto
+        {
+            Json = "{\"theme\":\"gruvbox\"}",
+            UpdatedAt = 2000
+        });
+        await _store.UpsertPreferencesAsync(userA, new UserPreferencesDto
+        {
+            Json = "{\"theme\":\"old\"}",
+            UpdatedAt = 1000
+        });
+
+        var prefsA = await _store.GetPreferencesAsync(userA);
+        Assert.NotNull(prefsA);
+        Assert.Equal("{\"theme\":\"gruvbox\"}", prefsA.Json);
+        Assert.Equal(2000, prefsA.UpdatedAt);
+
+        Assert.Null(await _store.GetPreferencesAsync(userB));
+    }
+
+    [Fact]
+    public async Task MediaRequests_CreateListDelete()
+    {
+        var userA = Guid.NewGuid();
+        var userB = Guid.NewGuid();
+
+        var created = await _store.CreateMediaRequestAsync(userA, new CreateMediaRequestDto
+        {
+            Title = "Shut Up",
+            Artist = "Alan Walker",
+            Kind = "music",
+            SourceUrl = "https://example.com/track"
+        });
+
+        var listA = await _store.GetMediaRequestsAsync(userA);
+        Assert.Single(listA);
+        Assert.Equal(created.Id, listA[0].Id);
+        Assert.Equal("pending", listA[0].Status);
+
+        Assert.Empty(await _store.GetMediaRequestsAsync(userB));
+        Assert.False(await _store.DeleteMediaRequestAsync(userB, created.Id));
+        Assert.True(await _store.DeleteMediaRequestAsync(userA, created.Id));
+        Assert.Empty(await _store.GetMediaRequestsAsync(userA));
+    }
+}

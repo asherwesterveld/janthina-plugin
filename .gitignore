@@ -1,0 +1,10 @@
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+*.db
+*.db-wal
+*.db-shm
+.direnv/

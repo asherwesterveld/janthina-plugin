@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Jellyfin.Plugin.Janthina.Tests/Jellyfin.Plugin.Janthina.Tests.csproj" />
+  <Project Path="Jellyfin.Plugin.Janthina/Jellyfin.Plugin.Janthina.csproj" />
+</Solution>

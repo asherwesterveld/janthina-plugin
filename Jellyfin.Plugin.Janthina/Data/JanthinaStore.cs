@@ -1,0 +1,483 @@
+using Jellyfin.Plugin.Janthina.Models;
+using Microsoft.Data.Sqlite;
+
+namespace Jellyfin.Plugin.Janthina.Data;
+
+/// <summary>
+/// Thread-safe SQLite store for Janthina per-user podcast sync, preferences,
+/// and media requests. Uses last-write-wins (LWW) merging on <c>updated_at</c>.
+/// </summary>
+public sealed class JanthinaStore : IDisposable
+{
+    private readonly string _connectionString;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+
+    public JanthinaStore(string dbPath)
+    {
+        var dir = Path.GetDirectoryName(dbPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared
+        }.ToString();
+
+        InitializeSchema();
+    }
+
+    private void InitializeSchema()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS podcast_subscriptions (
+                user_id TEXT NOT NULL,
+                feed_url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                artwork_url TEXT,
+                description TEXT,
+                auto_download INTEGER NOT NULL DEFAULT 0,
+                auto_add_to_inbox INTEGER NOT NULL DEFAULT 1,
+                default_speed REAL NOT NULL DEFAULT 1.0,
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, feed_url)
+            );
+
+            CREATE TABLE IF NOT EXISTS episode_states (
+                user_id TEXT NOT NULL,
+                episode_id TEXT NOT NULL,
+                played INTEGER NOT NULL DEFAULT 0,
+                inbox_state INTEGER NOT NULL DEFAULT 0,
+                position_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, episode_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_preferences (
+                user_id TEXT PRIMARY KEY,
+                prefs_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS media_requests (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT,
+                kind TEXT NOT NULL,
+                external_id TEXT,
+                source_url TEXT,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_podcast_subs_user_updated
+                ON podcast_subscriptions (user_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_episode_states_user_updated
+                ON episode_states (user_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_media_requests_user_created
+                ON media_requests (user_id, created_at);
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private SqliteConnection OpenConnection()
+    {
+        var conn = new SqliteConnection(_connectionString);
+        conn.Open();
+        return conn;
+    }
+
+    public static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    public async Task<PodcastSyncResponse> GetPodcastSyncAsync(Guid userId, long sinceMs)
+    {
+        var uid = userId.ToString("D");
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+
+        var subs = await ReadSubscriptionsSinceAsync(conn, uid, sinceMs).ConfigureAwait(false);
+        var states = await ReadEpisodeStatesSinceAsync(conn, uid, sinceMs).ConfigureAwait(false);
+
+        return new PodcastSyncResponse
+        {
+            ServerTimeMs = NowMs(),
+            Subscriptions = subs,
+            EpisodeStates = states
+        };
+    }
+
+    public async Task<PodcastSyncResponse> MergePodcastSyncAsync(Guid userId, PodcastSyncRequest request)
+    {
+        var uid = userId.ToString("D");
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync().ConfigureAwait(false);
+
+            foreach (var sub in request.Subscriptions)
+            {
+                if (string.IsNullOrWhiteSpace(sub.FeedUrl))
+                {
+                    continue;
+                }
+
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO podcast_subscriptions (
+                        user_id, feed_url, title, author, artwork_url, description,
+                        auto_download, auto_add_to_inbox, default_speed, is_deleted, updated_at
+                    ) VALUES (
+                        $uid, $feed_url, $title, $author, $artwork_url, $description,
+                        $auto_download, $auto_add_to_inbox, $default_speed, $is_deleted, $updated_at
+                    )
+                    ON CONFLICT(user_id, feed_url) DO UPDATE SET
+                        title = excluded.title,
+                        author = excluded.author,
+                        artwork_url = excluded.artwork_url,
+                        description = excluded.description,
+                        auto_download = excluded.auto_download,
+                        auto_add_to_inbox = excluded.auto_add_to_inbox,
+                        default_speed = excluded.default_speed,
+                        is_deleted = excluded.is_deleted,
+                        updated_at = excluded.updated_at
+                    WHERE excluded.updated_at >= podcast_subscriptions.updated_at;
+                    """;
+                cmd.Parameters.AddWithValue("$uid", uid);
+                cmd.Parameters.AddWithValue("$feed_url", sub.FeedUrl.Trim());
+                cmd.Parameters.AddWithValue("$title", sub.Title);
+                cmd.Parameters.AddWithValue("$author", sub.Author);
+                cmd.Parameters.AddWithValue("$artwork_url", (object?)sub.ArtworkUrl ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$description", (object?)sub.Description ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$auto_download", sub.AutoDownload ? 1 : 0);
+                cmd.Parameters.AddWithValue("$auto_add_to_inbox", sub.AutoAddToInbox ? 1 : 0);
+                cmd.Parameters.AddWithValue("$default_speed", sub.DefaultSpeed);
+                cmd.Parameters.AddWithValue("$is_deleted", sub.IsDeleted ? 1 : 0);
+                cmd.Parameters.AddWithValue("$updated_at", sub.UpdatedAt > 0 ? sub.UpdatedAt : NowMs());
+                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+
+            foreach (var st in request.EpisodeStates)
+            {
+                if (string.IsNullOrWhiteSpace(st.EpisodeId))
+                {
+                    continue;
+                }
+
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO episode_states (
+                        user_id, episode_id, played, inbox_state, position_ms, updated_at
+                    ) VALUES (
+                        $uid, $episode_id, $played, $inbox_state, $position_ms, $updated_at
+                    )
+                    ON CONFLICT(user_id, episode_id) DO UPDATE SET
+                        played = excluded.played,
+                        inbox_state = excluded.inbox_state,
+                        position_ms = excluded.position_ms,
+                        updated_at = excluded.updated_at
+                    WHERE excluded.updated_at >= episode_states.updated_at;
+                    """;
+                cmd.Parameters.AddWithValue("$uid", uid);
+                cmd.Parameters.AddWithValue("$episode_id", st.EpisodeId.Trim());
+                cmd.Parameters.AddWithValue("$played", st.Played ? 1 : 0);
+                cmd.Parameters.AddWithValue("$inbox_state", st.InboxState);
+                cmd.Parameters.AddWithValue("$position_ms", Math.Max(0, st.PositionMs));
+                cmd.Parameters.AddWithValue("$updated_at", st.UpdatedAt > 0 ? st.UpdatedAt : NowMs());
+                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync().ConfigureAwait(false);
+
+            var subs = await ReadSubscriptionsSinceAsync(conn, uid, request.SinceMs).ConfigureAwait(false);
+            var states = await ReadEpisodeStatesSinceAsync(conn, uid, request.SinceMs).ConfigureAwait(false);
+
+            return new PodcastSyncResponse
+            {
+                ServerTimeMs = NowMs(),
+                Subscriptions = subs,
+                EpisodeStates = states
+            };
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private static async Task<List<PodcastSubscriptionDto>> ReadSubscriptionsSinceAsync(
+        SqliteConnection conn,
+        string uid,
+        long sinceMs)
+    {
+        var results = new List<PodcastSubscriptionDto>();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT feed_url, title, author, artwork_url, description,
+                   auto_download, auto_add_to_inbox, default_speed, is_deleted, updated_at
+            FROM podcast_subscriptions
+            WHERE user_id = $uid AND updated_at > $since
+            ORDER BY updated_at ASC;
+            """;
+        cmd.Parameters.AddWithValue("$uid", uid);
+        cmd.Parameters.AddWithValue("$since", sinceMs);
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            results.Add(new PodcastSubscriptionDto
+            {
+                FeedUrl = reader.GetString(0),
+                Title = reader.GetString(1),
+                Author = reader.GetString(2),
+                ArtworkUrl = reader.IsDBNull(3) ? null : reader.GetString(3),
+                Description = reader.IsDBNull(4) ? null : reader.GetString(4),
+                AutoDownload = reader.GetInt32(5) != 0,
+                AutoAddToInbox = reader.GetInt32(6) != 0,
+                DefaultSpeed = reader.GetDouble(7),
+                IsDeleted = reader.GetInt32(8) != 0,
+                UpdatedAt = reader.GetInt64(9)
+            });
+        }
+
+        return results;
+    }
+
+    private static async Task<List<EpisodeStateDto>> ReadEpisodeStatesSinceAsync(
+        SqliteConnection conn,
+        string uid,
+        long sinceMs)
+    {
+        var results = new List<EpisodeStateDto>();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT episode_id, played, inbox_state, position_ms, updated_at
+            FROM episode_states
+            WHERE user_id = $uid AND updated_at > $since
+            ORDER BY updated_at ASC;
+            """;
+        cmd.Parameters.AddWithValue("$uid", uid);
+        cmd.Parameters.AddWithValue("$since", sinceMs);
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            results.Add(new EpisodeStateDto
+            {
+                EpisodeId = reader.GetString(0),
+                Played = reader.GetInt32(1) != 0,
+                InboxState = reader.GetInt32(2),
+                PositionMs = reader.GetInt64(3),
+                UpdatedAt = reader.GetInt64(4)
+            });
+        }
+
+        return results;
+    }
+
+    public async Task<UserPreferencesDto?> GetPreferencesAsync(Guid userId)
+    {
+        var uid = userId.ToString("D");
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT prefs_json, updated_at FROM user_preferences WHERE user_id = $uid;";
+        cmd.Parameters.AddWithValue("$uid", uid);
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        if (!await reader.ReadAsync().ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return new UserPreferencesDto
+        {
+            Json = reader.GetString(0),
+            UpdatedAt = reader.GetInt64(1)
+        };
+    }
+
+    public async Task<UserPreferencesDto> UpsertPreferencesAsync(Guid userId, UserPreferencesDto dto)
+    {
+        var uid = userId.ToString("D");
+        var ts = dto.UpdatedAt > 0 ? dto.UpdatedAt : NowMs();
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO user_preferences (user_id, prefs_json, updated_at)
+                VALUES ($uid, $json, $updated_at)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    prefs_json = excluded.prefs_json,
+                    updated_at = excluded.updated_at
+                WHERE excluded.updated_at >= user_preferences.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("$uid", uid);
+            cmd.Parameters.AddWithValue("$json", dto.Json);
+            cmd.Parameters.AddWithValue("$updated_at", ts);
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+
+        return (await GetPreferencesAsync(userId).ConfigureAwait(false)) ?? new UserPreferencesDto
+        {
+            Json = dto.Json,
+            UpdatedAt = ts
+        };
+    }
+
+    public async Task<List<MediaRequestDto>> GetMediaRequestsAsync(Guid userId)
+    {
+        var uid = userId.ToString("D");
+        var results = new List<MediaRequestDto>();
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, title, artist, album, kind, external_id, source_url, status, created_at
+            FROM media_requests
+            WHERE user_id = $uid
+            ORDER BY created_at DESC;
+            """;
+        cmd.Parameters.AddWithValue("$uid", uid);
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            results.Add(new MediaRequestDto
+            {
+                Id = reader.GetString(0),
+                Title = reader.GetString(1),
+                Artist = reader.GetString(2),
+                Album = reader.IsDBNull(3) ? null : reader.GetString(3),
+                Kind = reader.GetString(4),
+                ExternalId = reader.IsDBNull(5) ? null : reader.GetString(5),
+                SourceUrl = reader.IsDBNull(6) ? null : reader.GetString(6),
+                Status = reader.GetString(7),
+                CreatedAt = reader.GetInt64(8)
+            });
+        }
+
+        return results;
+    }
+
+    public async Task<MediaRequestDto> CreateMediaRequestAsync(Guid userId, CreateMediaRequestDto dto)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var now = NowMs();
+        var item = new MediaRequestDto
+        {
+            Id = id,
+            Title = dto.Title,
+            Artist = dto.Artist,
+            Album = dto.Album,
+            Kind = string.IsNullOrWhiteSpace(dto.Kind) ? "music" : dto.Kind,
+            ExternalId = dto.ExternalId,
+            SourceUrl = dto.SourceUrl,
+            Status = "pending",
+            CreatedAt = now
+        };
+
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO media_requests (
+                    id, user_id, title, artist, album, kind, external_id, source_url, status, created_at
+                ) VALUES (
+                    $id, $uid, $title, $artist, $album, $kind, $external_id, $source_url, $status, $created_at
+                );
+                """;
+            cmd.Parameters.AddWithValue("$id", item.Id);
+            cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+            cmd.Parameters.AddWithValue("$title", item.Title);
+            cmd.Parameters.AddWithValue("$artist", item.Artist);
+            cmd.Parameters.AddWithValue("$album", (object?)item.Album ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$kind", item.Kind);
+            cmd.Parameters.AddWithValue("$external_id", (object?)item.ExternalId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$source_url", (object?)item.SourceUrl ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$status", item.Status);
+            cmd.Parameters.AddWithValue("$created_at", item.CreatedAt);
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+
+        return item;
+    }
+
+    public async Task<bool> DeleteMediaRequestAsync(Guid userId, string id)
+    {
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM media_requests WHERE id = $id AND user_id = $uid;";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+            return await cmd.ExecuteNonQueryAsync().ConfigureAwait(false) > 0;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<int> PruneOldTombstonesAsync(int retentionDays, long? nowMsOverride = null)
+    {
+        var days = Math.Clamp(retentionDays, 1, 3650);
+        var now = nowMsOverride ?? NowMs();
+        var cutoff = now - (long)days * 24 * 60 * 60 * 1000;
+
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM podcast_subscriptions
+                WHERE is_deleted = 1 AND updated_at < $cutoff;
+                """;
+            cmd.Parameters.AddWithValue("$cutoff", cutoff);
+            return await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public void Dispose()
+    {
+        _writeLock.Dispose();
+    }
+}

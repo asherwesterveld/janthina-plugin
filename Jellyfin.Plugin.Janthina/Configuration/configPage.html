@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Janthina</title>
+</head>
+<body>
+  <div id="JanthinaConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+    <div data-role="content">
+      <div class="content-primary">
+        <form id="JanthinaConfigForm">
+          <h2>Janthina Companion Settings</h2>
+
+          <div class="checkboxContainer checkboxContainer-withDescription">
+            <label class="emby-checkbox-label">
+              <input id="EnablePodcastSync" name="EnablePodcastSync" type="checkbox" is="emby-checkbox" />
+              <span>Enable per-user podcast sync</span>
+            </label>
+            <div class="fieldDescription">Sync RSS subscriptions, played states, inbox states, and resume positions across devices.</div>
+          </div>
+
+          <div class="checkboxContainer checkboxContainer-withDescription">
+            <label class="emby-checkbox-label">
+              <input id="EnableSmartMixes" name="EnableSmartMixes" type="checkbox" is="emby-checkbox" />
+              <span>Enable smart mixes</span>
+            </label>
+            <div class="fieldDescription">Expose Supermix, Forgotten Favorites, and Instant Mix endpoints.</div>
+          </div>
+
+          <div class="checkboxContainer checkboxContainer-withDescription">
+            <label class="emby-checkbox-label">
+              <input id="EnablePreferencesSync" name="EnablePreferencesSync" type="checkbox" is="emby-checkbox" />
+              <span>Enable app preferences sync</span>
+            </label>
+            <div class="fieldDescription">Allow Janthina clients to sync user preferences across devices.</div>
+          </div>
+
+          <div class="checkboxContainer checkboxContainer-withDescription">
+            <label class="emby-checkbox-label">
+              <input id="EnableMediaRequests" name="EnableMediaRequests" type="checkbox" is="emby-checkbox" />
+              <span>Enable media requests</span>
+            </label>
+            <div class="fieldDescription">Store user requests for music not yet in the Jellyfin library.</div>
+          </div>
+
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="AudioMuseBaseUrl">AudioMuse-AI Base URL (optional)</label>
+            <input id="AudioMuseBaseUrl" name="AudioMuseBaseUrl" type="url" is="emby-input" />
+            <div class="fieldDescription">Optional base URL for AudioMuse-AI sonic similarity integration (e.g. http://localhost:8000).</div>
+          </div>
+
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="TombstoneRetentionDays">Tombstone Retention (days)</label>
+            <input id="TombstoneRetentionDays" name="TombstoneRetentionDays" type="number" min="7" max="365" is="emby-input" />
+            <div class="fieldDescription">How long deleted podcast subscriptions are retained as tombstones for multi-device sync.</div>
+          </div>
+
+          <div>
+            <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+              <span>Save</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="text/javascript">
+      var JanthinaConfig = {
+        pluginUniqueId: '7a9b4c2e-8f1d-4e5a-9b3c-6d2f1a8e4c70'
+      };
+
+      document.querySelector('#JanthinaConfigPage').addEventListener('pageshow', function () {
+        Dashboard.showLoadingMsg();
+        ApiClient.getPluginConfiguration(JanthinaConfig.pluginUniqueId).then(function (config) {
+          document.querySelector('#EnablePodcastSync').checked = config.EnablePodcastSync !== false;
+          document.querySelector('#EnableSmartMixes').checked = config.EnableSmartMixes !== false;
+          document.querySelector('#EnablePreferencesSync').checked = config.EnablePreferencesSync !== false;
+          document.querySelector('#EnableMediaRequests').checked = config.EnableMediaRequests !== false;
+          document.querySelector('#AudioMuseBaseUrl').value = config.AudioMuseBaseUrl || '';
+          document.querySelector('#TombstoneRetentionDays').value = config.TombstoneRetentionDays || 90;
+          Dashboard.hideLoadingMsg();
+        });
+      });
+
+      document.querySelector('#JanthinaConfigForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        Dashboard.showLoadingMsg();
+        ApiClient.getPluginConfiguration(JanthinaConfig.pluginUniqueId).then(function (config) {
+          config.EnablePodcastSync = document.querySelector('#EnablePodcastSync').checked;
+          config.EnableSmartMixes = document.querySelector('#EnableSmartMixes').checked;
+          config.EnablePreferencesSync = document.querySelector('#EnablePreferencesSync').checked;
+          config.EnableMediaRequests = document.querySelector('#EnableMediaRequests').checked;
+          config.AudioMuseBaseUrl = document.querySelector('#AudioMuseBaseUrl').value.trim();
+          config.TombstoneRetentionDays = parseInt(document.querySelector('#TombstoneRetentionDays').value, 10) || 90;
+          ApiClient.updatePluginConfiguration(JanthinaConfig.pluginUniqueId, config).then(function (result) {
+            Dashboard.processPluginConfigurationUpdateResult(result);
+          });
+        });
+        return false;
+      });
+    </script>
+  </div>
+</body>
+</html>
