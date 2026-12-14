@@ -102,3 +102,14 @@ public sealed class SmartMixResponse
     public long GeneratedAtMs { get; set; }
     public List<SmartMixItemDto> Items { get; set; } = [];
 }
+
+public sealed class MixCardDto
+{
+    public string Id { get; set; } = string.Empty;
+    public string Endpoint { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+    public string Subtitle { get; set; } = string.Empty;
+    public string Category { get; set; } = "core";
+    public string AccentHex { get; set; } = "#5B4B8A";
+    public Guid? ArtworkItemId { get; set; }
+}

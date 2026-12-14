@@ -53,7 +53,7 @@ public class JanthinaController : ControllerBase
         return Ok(new CapabilitiesResponse
         {
             PluginName = "Janthina",
-            Version = Plugin.Instance?.Version.ToString(3) ?? "0.1.0",
+            Version = Plugin.Instance?.Version.ToString(3) ?? "0.1.1",
             ServerTimeMs = JanthinaStore.NowMs(),
             Features = new FeatureFlags
             {
@@ -151,6 +151,154 @@ public class JanthinaController : ControllerBase
         return deleted ? NoContent() : NotFound();
     }
 
+    [HttpGet("mixes/catalog")]
+    public ActionResult<List<MixCardDto>> GetMixCatalog()
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var cards = new List<MixCardDto>
+        {
+            new()
+            {
+                Id = "supermix",
+                Endpoint = "supermix",
+                Title = "My Supermix",
+                Subtitle = "Favorites, top plays & discovery",
+                Category = "core",
+                AccentHex = "#5B4B8A"
+            },
+            new()
+            {
+                Id = "on-repeat",
+                Endpoint = "on-repeat",
+                Title = "On Repeat",
+                Subtitle = "Songs you've been playing lately",
+                Category = "core",
+                AccentHex = "#8A3B5E"
+            },
+            new()
+            {
+                Id = "explore",
+                Endpoint = "explore",
+                Title = "Explore Mix",
+                Subtitle = "Unheard tracks matching your taste",
+                Category = "core",
+                AccentHex = "#2E6F65"
+            },
+            new()
+            {
+                Id = "forgotten-favorites",
+                Endpoint = "forgotten-favorites",
+                Title = "Forgotten Favorites",
+                Subtitle = "Loved & past heavy-rotation tracks",
+                Category = "core",
+                AccentHex = "#3A6B7C"
+            },
+            new()
+            {
+                Id = "recently-discovered",
+                Endpoint = "recently-discovered",
+                Title = "Recently Discovered",
+                Subtitle = "Fresh additions with few plays",
+                Category = "core",
+                AccentHex = "#7B4F3B"
+            }
+        };
+
+        var topTracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending)],
+            Limit = 120
+        }).OfType<Audio>().ToList();
+
+        var artistScores = new Dictionary<string, (int Count, Guid? ArtistId, Guid? ArtId)>(StringComparer.OrdinalIgnoreCase);
+        var genreCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var decadeCounts = new Dictionary<int, int>();
+
+        foreach (var t in topTracks)
+        {
+            var plays = Math.Max(1, _userDataManager.GetUserData(user, t)?.PlayCount ?? 1);
+            var artistName = t.Artists.FirstOrDefault() ?? t.AlbumArtists.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(artistName))
+            {
+                var artistObj = _libraryManager.GetArtist(artistName);
+                var existing = artistScores.GetValueOrDefault(artistName);
+                artistScores[artistName] = (
+                    existing.Count + plays,
+                    existing.ArtistId ?? artistObj?.Id,
+                    existing.ArtId ?? artistObj?.Id ?? t.AlbumEntity?.Id ?? t.Id);
+            }
+
+            foreach (var g in t.Genres)
+            {
+                if (!string.IsNullOrWhiteSpace(g))
+                {
+                    genreCounts[g] = genreCounts.GetValueOrDefault(g, 0) + plays;
+                }
+            }
+
+            if (t.ProductionYear is >= 1950 and <= 2039)
+            {
+                var decade = t.ProductionYear.Value / 10 * 10;
+                decadeCounts[decade] = decadeCounts.GetValueOrDefault(decade, 0) + plays;
+            }
+        }
+
+        foreach (var kv in artistScores.OrderByDescending(x => x.Value.Count).Where(x => x.Value.ArtistId != null).Take(2))
+        {
+            var artistId = kv.Value.ArtistId!.Value;
+            cards.Add(new MixCardDto
+            {
+                Id = $"artist-{artistId:N}",
+                Endpoint = $"artist?artistId={artistId:D}",
+                Title = $"{kv.Key} Mix",
+                Subtitle = "Artist + similar sounds",
+                Category = "artist",
+                AccentHex = "#4B5D8A",
+                ArtworkItemId = kv.Value.ArtId
+            });
+        }
+
+        foreach (var kv in genreCounts.OrderByDescending(x => x.Value).Take(2))
+        {
+            cards.Add(new MixCardDto
+            {
+                Id = $"genre-{kv.Key}",
+                Endpoint = $"genre?genre={Uri.EscapeDataString(kv.Key)}",
+                Title = $"{kv.Key} Mix",
+                Subtitle = "Top & fresh genre picks",
+                Category = "genre",
+                AccentHex = "#6B4E71"
+            });
+        }
+
+        foreach (var kv in decadeCounts.OrderByDescending(x => x.Value).Take(2))
+        {
+            cards.Add(new MixCardDto
+            {
+                Id = $"decade-{kv.Key}",
+                Endpoint = $"decade?decade={kv.Key}",
+                Title = $"{kv.Key}s Mix",
+                Subtitle = $"Favorites from the {kv.Key}s",
+                Category = "decade",
+                AccentHex = "#7A5C3E"
+            });
+        }
+
+        return Ok(cards);
+    }
+
     [HttpGet("mixes/supermix")]
     public ActionResult<SmartMixResponse> GetSupermix([FromQuery] int limit = 50)
     {
@@ -172,7 +320,7 @@ public class JanthinaController : ControllerBase
             Recursive = true,
             IsFavorite = true,
             OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
-            Limit = safeLimit
+            Limit = safeLimit * 2
         }).OfType<Audio>();
 
         var topPlayed = _libraryManager.GetItemList(new InternalItemsQuery(user)
@@ -180,7 +328,7 @@ public class JanthinaController : ControllerBase
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
             OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending), (ItemSortBy.Random, SortOrder.Ascending)],
-            Limit = safeLimit
+            Limit = safeLimit * 2
         }).OfType<Audio>();
 
         var discovery = _libraryManager.GetItemList(new InternalItemsQuery(user)
@@ -188,11 +336,11 @@ public class JanthinaController : ControllerBase
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
             OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
-            Limit = safeLimit
+            Limit = safeLimit * 2
         }).OfType<Audio>();
 
         var blended = InterleaveTracks(favs, topPlayed, discovery);
-        var items = SpreadByArtist(blended, safeLimit).Select(MapMixItem).ToList();
+        var items = SpreadTracks(blended, safeLimit, maxPerArtist: 3, maxPerAlbum: 3).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
@@ -220,29 +368,95 @@ public class JanthinaController : ControllerBase
 
         var safeLimit = Math.Clamp(limit, 1, 200);
         var cutoff = DateTime.UtcNow.AddDays(-30);
-        var query = new InternalItemsQuery(user)
+
+        var favs = _libraryManager.GetItemList(new InternalItemsQuery(user)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
             IsFavorite = true,
             OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
-            Limit = 500
-        };
+            Limit = 300
+        }).OfType<Audio>();
 
-        var candidates = _libraryManager.GetItemList(query)
-            .OfType<Audio>()
+        var pastHeavy = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending)],
+            Limit = 500
+        }).OfType<Audio>()
+        .Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) >= 3);
+
+        var candidates = InterleaveTwo(favs, pastHeavy)
             .Where(a =>
             {
                 var data = _userDataManager.GetUserData(user, a);
                 return data?.LastPlayedDate == null || data.LastPlayedDate < cutoff;
             });
 
-        var items = SpreadByArtist(candidates, safeLimit).Select(MapMixItem).ToList();
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
             Name = "Forgotten Favorites",
             MixType = "forgotten-favorites",
+            Source = "jellyfin",
+            GeneratedAtMs = JanthinaStore.NowMs(),
+            Items = items
+        });
+    }
+
+    [HttpGet("mixes/on-repeat")]
+    public ActionResult<SmartMixResponse> GetOnRepeat([FromQuery] int limit = 40)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var safeLimit = Math.Clamp(limit, 1, 200);
+        var allTop = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending)],
+            Limit = 500
+        }).OfType<Audio>().ToList();
+
+        var recentCutoff = DateTime.UtcNow.AddDays(-21);
+        var candidates = allTop.Where(a =>
+        {
+            var data = _userDataManager.GetUserData(user, a);
+            return (data?.PlayCount ?? 0) >= 2 && data?.LastPlayedDate >= recentCutoff;
+        }).ToList();
+
+        if (candidates.Count < 10)
+        {
+            var widerCutoff = DateTime.UtcNow.AddDays(-60);
+            candidates = allTop.Where(a =>
+            {
+                var data = _userDataManager.GetUserData(user, a);
+                return (data?.PlayCount ?? 0) >= 2 && data?.LastPlayedDate >= widerCutoff;
+            }).ToList();
+        }
+
+        if (candidates.Count == 0)
+        {
+            candidates = allTop.Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) >= 1).ToList();
+        }
+
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 3).Select(MapMixItem).ToList();
+
+        return Ok(new SmartMixResponse
+        {
+            Name = "On Repeat",
+            MixType = "on-repeat",
             Source = "jellyfin",
             GeneratedAtMs = JanthinaStore.NowMs(),
             Items = items
@@ -279,7 +493,7 @@ public class JanthinaController : ControllerBase
         });
 
         var candidates = lowPlay.Concat(recent);
-        var items = SpreadByArtist(candidates, safeLimit).Select(MapMixItem).ToList();
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
@@ -288,6 +502,253 @@ public class JanthinaController : ControllerBase
             Source = "jellyfin",
             GeneratedAtMs = JanthinaStore.NowMs(),
             Items = items
+        });
+    }
+
+    [HttpGet("mixes/explore")]
+    public async Task<ActionResult<SmartMixResponse>> GetExploreMix([FromQuery] int limit = 40)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var safeLimit = Math.Clamp(limit, 1, 200);
+        var recentSeeds = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)],
+            Limit = 10
+        }).OfType<Audio>();
+
+        var favSeeds = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            IsFavorite = true,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = 10
+        }).OfType<Audio>();
+
+        var seeds = InterleaveTwo(recentSeeds, favSeeds).DistinctBy(a => a.Id).Take(5).ToList();
+        var seedIds = seeds.Select(s => s.Id).ToHashSet();
+        var staleCutoff = DateTime.UtcNow.AddDays(-60);
+
+        bool IsUnheardOrStale(Audio a)
+        {
+            var data = _userDataManager.GetUserData(user, a);
+            return data == null || data.PlayCount == 0 || data.LastPlayedDate == null || data.LastPlayedDate < staleCutoff;
+        }
+
+        var cfg = Plugin.Instance?.Configuration;
+        var audioMuseCandidates = new List<Audio>();
+        if (!string.IsNullOrWhiteSpace(cfg?.AudioMuseBaseUrl) && seeds.Count > 0)
+        {
+            var tasks = seeds.Select(s => _audioMuse.GetSimilarTrackIdsAsync(
+                cfg.AudioMuseBaseUrl,
+                cfg.AudioMuseApiToken,
+                s.Id,
+                15,
+                HttpContext.RequestAborted));
+            var batches = await Task.WhenAll(tasks).ConfigureAwait(false);
+            foreach (var id in batches.SelectMany(b => b))
+            {
+                if (seedIds.Contains(id))
+                {
+                    continue;
+                }
+
+                if (_libraryManager.GetItemById(id) is Audio audio && IsUnheardOrStale(audio))
+                {
+                    audioMuseCandidates.Add(audio);
+                }
+            }
+        }
+
+        var seedGenres = seeds.SelectMany(s => s.Genres).Distinct(StringComparer.OrdinalIgnoreCase).Take(6).ToArray();
+        var genreCandidates = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            Genres = seedGenres,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = safeLimit * 4
+        }).OfType<Audio>()
+        .Where(a => !seedIds.Contains(a.Id) && IsUnheardOrStale(a));
+
+        var amSpread = SpreadTracks(audioMuseCandidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 2);
+        var source = amSpread.Count >= 10 ? "audiomuse" : (amSpread.Count > 0 ? "hybrid" : "jellyfin");
+        var combined = SpreadTracks(amSpread.Concat(genreCandidates), safeLimit, maxPerArtist: 3, maxPerAlbum: 2);
+
+        return Ok(new SmartMixResponse
+        {
+            Name = "Explore Mix",
+            MixType = "explore",
+            Source = source,
+            GeneratedAtMs = JanthinaStore.NowMs(),
+            Items = combined.Select(MapMixItem).ToList()
+        });
+    }
+
+    [HttpGet("mixes/artist")]
+    public async Task<ActionResult<SmartMixResponse>> GetArtistMix(
+        [FromQuery] Guid artistId,
+        [FromQuery] int limit = 40)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var artistItem = _libraryManager.GetItemById(artistId);
+        if (artistItem is null)
+        {
+            return NotFound("Artist not found.");
+        }
+
+        var safeLimit = Math.Clamp(limit, 1, 200);
+        var artistTracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            ArtistIds = [artistId],
+            OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending), (ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = safeLimit
+        }).OfType<Audio>().ToList();
+
+        var similarTracks = new List<Audio>();
+        var cfg = Plugin.Instance?.Configuration;
+        if (!string.IsNullOrWhiteSpace(cfg?.AudioMuseBaseUrl) && artistTracks.Count > 0)
+        {
+            var tasks = artistTracks.Take(2).Select(t => _audioMuse.GetSimilarTrackIdsAsync(
+                cfg.AudioMuseBaseUrl,
+                cfg.AudioMuseApiToken,
+                t.Id,
+                20,
+                HttpContext.RequestAborted));
+            var batches = await Task.WhenAll(tasks).ConfigureAwait(false);
+            foreach (var id in batches.SelectMany(b => b))
+            {
+                if (_libraryManager.GetItemById(id) is Audio audio)
+                {
+                    similarTracks.Add(audio);
+                }
+            }
+        }
+
+        var genrePad = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            Genres = artistItem.Genres,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = safeLimit * 2
+        }).OfType<Audio>();
+
+        var source = similarTracks.Count >= 5 ? "audiomuse" : (similarTracks.Count > 0 ? "hybrid" : "jellyfin");
+        var blended = InterleaveTwo(artistTracks.Take(12), similarTracks.Concat(genrePad));
+        var spread = SpreadTracks(blended, safeLimit, maxPerArtist: 8, maxPerAlbum: 3);
+
+        return Ok(new SmartMixResponse
+        {
+            Name = $"{artistItem.Name} Mix",
+            MixType = "artist",
+            Source = source,
+            GeneratedAtMs = JanthinaStore.NowMs(),
+            Items = spread.Select(MapMixItem).ToList()
+        });
+    }
+
+    [HttpGet("mixes/genre")]
+    public ActionResult<SmartMixResponse> GetGenreMix(
+        [FromQuery] string genre,
+        [FromQuery] int limit = 40)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        if (string.IsNullOrWhiteSpace(genre))
+        {
+            return BadRequest("genre is required.");
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var safeLimit = Math.Clamp(limit, 1, 200);
+        var tracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            Genres = [genre.Trim()],
+            OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending), (ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = safeLimit * 3
+        }).OfType<Audio>();
+
+        var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3);
+        return Ok(new SmartMixResponse
+        {
+            Name = $"{genre.Trim()} Mix",
+            MixType = "genre",
+            Source = "jellyfin",
+            GeneratedAtMs = JanthinaStore.NowMs(),
+            Items = spread.Select(MapMixItem).ToList()
+        });
+    }
+
+    [HttpGet("mixes/decade")]
+    public ActionResult<SmartMixResponse> GetDecadeMix(
+        [FromQuery] int decade,
+        [FromQuery] int limit = 40)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var safeLimit = Math.Clamp(limit, 1, 200);
+        var years = Enumerable.Range(decade, 10).ToArray();
+        var tracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            Years = years,
+            OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending), (ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = safeLimit * 3
+        }).OfType<Audio>();
+
+        var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3);
+        return Ok(new SmartMixResponse
+        {
+            Name = $"{decade}s Mix",
+            MixType = "decade",
+            Source = "jellyfin",
+            GeneratedAtMs = JanthinaStore.NowMs(),
+            Items = spread.Select(MapMixItem).ToList()
         });
     }
 
@@ -364,7 +825,7 @@ public class JanthinaController : ControllerBase
         .OfType<Audio>()
         .Where(a => seenIds.Add(a.Id));
 
-        var jfSpread = SpreadByArtist(genreMatches, safeLimit - audioMuseTracks.Count);
+        var jfSpread = SpreadTracks(genreMatches, safeLimit - audioMuseTracks.Count, maxPerArtist: 3, maxPerAlbum: 3);
         var combined = audioMuseTracks.Concat(jfSpread).Take(safeLimit).Select(MapMixItem).ToList();
         var source = audioMuseTracks.Count > 0 ? "hybrid" : "jellyfin";
 
@@ -376,6 +837,27 @@ public class JanthinaController : ControllerBase
             GeneratedAtMs = JanthinaStore.NowMs(),
             Items = combined
         });
+    }
+
+    private static IEnumerable<Audio> InterleaveTwo(IEnumerable<Audio> a, IEnumerable<Audio> b)
+    {
+        using var ea = a.GetEnumerator();
+        using var eb = b.GetEnumerator();
+        var hasAny = true;
+        while (hasAny)
+        {
+            hasAny = false;
+            if (ea.MoveNext())
+            {
+                hasAny = true;
+                yield return ea.Current;
+            }
+            if (eb.MoveNext())
+            {
+                hasAny = true;
+                yield return eb.Current;
+            }
+        }
     }
 
     private static IEnumerable<Audio> InterleaveTracks(
@@ -408,14 +890,16 @@ public class JanthinaController : ControllerBase
         }
     }
 
-    private static List<Audio> SpreadByArtist(
+    private static List<Audio> SpreadTracks(
         IEnumerable<Audio> candidates,
         int limit,
-        int maxPerArtist = 3)
+        int maxPerArtist = 3,
+        int maxPerAlbum = 3)
     {
         var result = new List<Audio>(limit);
         var seenTracks = new HashSet<Guid>();
         var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var albumCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var track in candidates)
         {
@@ -430,13 +914,27 @@ public class JanthinaController : ControllerBase
             }
 
             var artistKey = track.Artists.FirstOrDefault() ?? track.AlbumArtists.FirstOrDefault() ?? string.Empty;
-            var count = artistCounts.GetValueOrDefault(artistKey, 0);
-            if (!string.IsNullOrEmpty(artistKey) && count >= maxPerArtist)
+            if (!string.IsNullOrEmpty(artistKey) && artistCounts.GetValueOrDefault(artistKey, 0) >= maxPerArtist)
             {
                 continue;
             }
 
-            artistCounts[artistKey] = count + 1;
+            var albumKey = track.AlbumEntity?.Id.ToString("N") ?? track.Album ?? string.Empty;
+            if (!string.IsNullOrEmpty(albumKey) && albumCounts.GetValueOrDefault(albumKey, 0) >= maxPerAlbum)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(artistKey))
+            {
+                artistCounts[artistKey] = artistCounts.GetValueOrDefault(artistKey, 0) + 1;
+            }
+
+            if (!string.IsNullOrEmpty(albumKey))
+            {
+                albumCounts[albumKey] = albumCounts.GetValueOrDefault(albumKey, 0) + 1;
+            }
+
             result.Add(track);
         }
 
