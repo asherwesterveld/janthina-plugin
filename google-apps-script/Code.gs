@@ -1,6 +1,8 @@
+/** @OnlyCurrentDoc */
 // Google Apps Script Web App for two-way sync with Jellyfin.Plugin.Janthina
+// @OnlyCurrentDoc restricts OAuth permissions strictly to THIS spreadsheet only.
 // Setup:
-// 1. Open a Google Sheet -> Extensions -> Apps Script -> paste this file.
+// 1. Open your Google Sheet -> Extensions -> Apps Script -> paste this file.
 // 2. Optionally set SECRET below to match "Google Sheets Webhook Secret" in Jellyfin.
 // 3. Deploy -> New deployment -> Web app -> Execute as: Me, Who has access: Anyone.
 // 4. Copy the Web App URL into Jellyfin -> Dashboard -> Plugins -> Janthina.
@@ -18,8 +20,7 @@ const HEADERS = [
   'Notes',
   'Status',
   'Created',
-  'Updated',
-  'SourceURL'
+  'Updated'
 ];
 
 function getOrCreateSheet_() {
@@ -31,8 +32,50 @@ function getOrCreateSheet_() {
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(HEADERS);
     sheet.setFrozenRows(1);
+    applyValidations_(sheet);
+  } else {
+    // Ensure headers & dropdowns stay up to date when upgrading.
+    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
+    applyValidations_(sheet);
   }
   return sheet;
+}
+
+function applyValidations_(sheet) {
+  const kindRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(['music', 'album', 'artist', 'audiobook', 'podcast'], true)
+    .setAllowInvalid(false)
+    .build();
+  sheet.getRange('F2:F1000').setDataValidation(kindRule);
+
+  const statusRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(['pending', 'fulfilled', 'rejected'], true)
+    .setAllowInvalid(false)
+    .build();
+  const statusRange = sheet.getRange('H2:H1000');
+  statusRange.setDataValidation(statusRule);
+
+  const rules = [
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextEqualTo('fulfilled')
+      .setBackground('#d9ead3')
+      .setFontColor('#274e13')
+      .setRanges([statusRange])
+      .build(),
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextEqualTo('rejected')
+      .setBackground('#f4cccc')
+      .setFontColor('#660000')
+      .setRanges([statusRange])
+      .build(),
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextEqualTo('pending')
+      .setBackground('#fff2cc')
+      .setFontColor('#7f6000')
+      .setRanges([statusRange])
+      .build()
+  ];
+  sheet.setConditionalFormatRules(rules);
 }
 
 function checkSecret_(provided) {
@@ -96,8 +139,7 @@ function doPost(e) {
     req.notes || '',
     req.status || 'pending',
     req.createdAt ? new Date(req.createdAt).toISOString() : '',
-    req.updatedAt ? new Date(req.updatedAt).toISOString() : '',
-    req.sourceUrl || ''
+    req.updatedAt ? new Date(req.updatedAt).toISOString() : ''
   ];
 
   for (let i = 1; i < rows.length; i++) {

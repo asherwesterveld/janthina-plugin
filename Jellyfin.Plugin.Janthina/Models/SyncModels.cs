@@ -126,4 +126,11 @@ public sealed class MixCardDto
     public string Category { get; set; } = "core";
     public string AccentHex { get; set; } = "#5B4B8A";
     public Guid? ArtworkItemId { get; set; }
+    public List<Guid> PreviewArtworkIds { get; set; } = [];
+}
+
+public sealed class FollowedArtistsDto
+{
+    public List<string> Artists { get; set; } = [];
+    public long UpdatedAt { get; set; }
 }

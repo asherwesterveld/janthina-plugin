@@ -259,18 +259,68 @@ public class JanthinaController : ControllerBase
             await _store.ApplySheetStatusUpdatesAsync(statuses).ConfigureAwait(false);
         }
 
-        var all = await _store.GetAllMediaRequestsAsync().ConfigureAwait(false);
-        foreach (var item in all)
+        var all = await _store.GetAllMediaRequestsWithUserIdsAsync().ConfigureAwait(false);
+        foreach (var (uid, item) in all)
         {
-            if (!statuses.ContainsKey(item.Id))
+            var pushedItem = item;
+            var backfilled = false;
+            if (string.IsNullOrWhiteSpace(item.Username) && uid != Guid.Empty)
+            {
+                var uname = _userManager.GetUserById(uid)?.Username;
+                if (!string.IsNullOrWhiteSpace(uname))
+                {
+                    await _store.BackfillRequestUsernameAsync(item.Id, uname).ConfigureAwait(false);
+                    pushedItem = new MediaRequestDto
+                    {
+                        Id = item.Id,
+                        Title = item.Title,
+                        Artist = item.Artist,
+                        Album = item.Album,
+                        Kind = item.Kind,
+                        ExternalId = item.ExternalId,
+                        SourceUrl = item.SourceUrl,
+                        Notes = item.Notes,
+                        Username = uname,
+                        Status = item.Status,
+                        CreatedAt = item.CreatedAt,
+                        UpdatedAt = item.UpdatedAt
+                    };
+                    backfilled = true;
+                }
+            }
+
+            if (backfilled || !statuses.ContainsKey(item.Id))
             {
                 await _sheets.PushUpsertAsync(
                     cfg.GoogleSheetsWebhookUrl,
                     cfg.GoogleSheetsWebhookSecret,
-                    item,
+                    pushedItem,
                     ct).ConfigureAwait(false);
             }
         }
+    }
+
+    [HttpGet("artists/followed")]
+    public async Task<ActionResult<FollowedArtistsDto>> GetFollowedArtists()
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var dto = await _store.GetFollowedArtistsAsync(userId).ConfigureAwait(false);
+        return Ok(dto ?? new FollowedArtistsDto());
+    }
+
+    [HttpPut("artists/followed")]
+    public async Task<ActionResult<FollowedArtistsDto>> PutFollowedArtists([FromBody] FollowedArtistsDto dto)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        return Ok(await _store.UpsertFollowedArtistsAsync(userId, dto).ConfigureAwait(false));
     }
 
     [HttpGet("mixes/catalog")]
@@ -344,6 +394,55 @@ public class JanthinaController : ControllerBase
             Limit = 120
         }).OfType<Audio>().ToList();
 
+        var recentAdded = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.DateCreated, SortOrder.Descending)],
+            Limit = 30
+        }).OfType<Audio>().ToList();
+
+        var favTracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            IsFavorite = true,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = 30
+        }).OfType<Audio>().ToList();
+
+        static List<Guid> ExtractPreviewIds(IEnumerable<Audio> tracks, int max = 4)
+        {
+            var ids = new List<Guid>(max);
+            var seen = new HashSet<Guid>();
+            foreach (var a in tracks)
+            {
+                var artId = a.AlbumEntity?.Id ?? a.Id;
+                if (seen.Add(artId))
+                {
+                    ids.Add(artId);
+                    if (ids.Count >= max)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return ids;
+        }
+
+        var supermixPreviews = ExtractPreviewIds(InterleaveTracks(favTracks, topTracks, recentAdded));
+        var onRepeatPreviews = ExtractPreviewIds(topTracks);
+        var explorePreviews = ExtractPreviewIds(recentAdded.Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) == 0).Concat(recentAdded));
+        var forgottenPreviews = ExtractPreviewIds(favTracks.Concat(topTracks));
+        var recentPreviews = ExtractPreviewIds(recentAdded);
+
+        cards[0].PreviewArtworkIds = supermixPreviews;
+        cards[1].PreviewArtworkIds = onRepeatPreviews;
+        cards[2].PreviewArtworkIds = explorePreviews;
+        cards[3].PreviewArtworkIds = forgottenPreviews;
+        cards[4].PreviewArtworkIds = recentPreviews;
+
         var artistScores = new Dictionary<string, (int Count, Guid? ArtistId, Guid? ArtId)>(StringComparer.OrdinalIgnoreCase);
         var genreCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var decadeCounts = new Dictionary<int, int>();
@@ -380,6 +479,8 @@ public class JanthinaController : ControllerBase
         foreach (var kv in artistScores.OrderByDescending(x => x.Value.Count).Where(x => x.Value.ArtistId != null).Take(2))
         {
             var artistId = kv.Value.ArtistId!.Value;
+            var previews = ExtractPreviewIds(
+                topTracks.Where(t => (t.Artists.FirstOrDefault() ?? t.AlbumArtists.FirstOrDefault()) == kv.Key));
             cards.Add(new MixCardDto
             {
                 Id = $"artist-{artistId:N}",
@@ -388,12 +489,15 @@ public class JanthinaController : ControllerBase
                 Subtitle = "Artist + similar sounds",
                 Category = "artist",
                 AccentHex = "#4B5D8A",
-                ArtworkItemId = kv.Value.ArtId
+                ArtworkItemId = kv.Value.ArtId,
+                PreviewArtworkIds = previews
             });
         }
 
         foreach (var kv in genreCounts.OrderByDescending(x => x.Value).Take(2))
         {
+            var previews = ExtractPreviewIds(
+                topTracks.Where(t => t.Genres.Contains(kv.Key, StringComparer.OrdinalIgnoreCase)));
             cards.Add(new MixCardDto
             {
                 Id = $"genre-{kv.Key}",
@@ -401,12 +505,15 @@ public class JanthinaController : ControllerBase
                 Title = $"{kv.Key} Mix",
                 Subtitle = "Top & fresh genre picks",
                 Category = "genre",
-                AccentHex = "#6B4E71"
+                AccentHex = "#6B4E71",
+                PreviewArtworkIds = previews
             });
         }
 
         foreach (var kv in decadeCounts.OrderByDescending(x => x.Value).Take(2))
         {
+            var previews = ExtractPreviewIds(
+                topTracks.Where(t => t.ProductionYear is >= 1950 and <= 2039 && (t.ProductionYear.Value / 10 * 10) == kv.Key));
             cards.Add(new MixCardDto
             {
                 Id = $"decade-{kv.Key}",
@@ -414,7 +521,8 @@ public class JanthinaController : ControllerBase
                 Title = $"{kv.Key}s Mix",
                 Subtitle = $"Favorites from the {kv.Key}s",
                 Category = "decade",
-                AccentHex = "#7A5C3E"
+                AccentHex = "#7A5C3E",
+                PreviewArtworkIds = previews
             });
         }
 

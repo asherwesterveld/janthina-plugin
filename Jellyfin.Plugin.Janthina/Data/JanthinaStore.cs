@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Jellyfin.Plugin.Janthina.Models;
 using Microsoft.Data.Sqlite;
 
@@ -83,6 +84,12 @@ public sealed class JanthinaStore : IDisposable
                 status TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS followed_artists (
+                user_id TEXT PRIMARY KEY,
+                artists_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_podcast_subs_user_updated
@@ -398,6 +405,108 @@ public sealed class JanthinaStore : IDisposable
         }
 
         return results;
+    }
+
+    public async Task<List<(Guid UserId, MediaRequestDto Request)>> GetAllMediaRequestsWithUserIdsAsync()
+    {
+        var results = new List<(Guid, MediaRequestDto)>();
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, title, artist, album, kind, external_id, source_url, notes, username, status, created_at, updated_at, user_id
+            FROM media_requests
+            ORDER BY created_at DESC;
+            """;
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            var req = ReadMediaRequest(reader);
+            var uid = Guid.TryParse(reader.GetString(12), out var g) ? g : Guid.Empty;
+            results.Add((uid, req));
+        }
+
+        return results;
+    }
+
+    public async Task BackfillRequestUsernameAsync(string id, string username)
+    {
+        if (string.IsNullOrWhiteSpace(username))
+        {
+            return;
+        }
+
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE media_requests SET username = $username WHERE id = $id AND (username IS NULL OR username = '');";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$username", username);
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<FollowedArtistsDto?> GetFollowedArtistsAsync(Guid userId)
+    {
+        var uid = userId.ToString("D");
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT artists_json, updated_at FROM followed_artists WHERE user_id = $uid;";
+        cmd.Parameters.AddWithValue("$uid", uid);
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        if (!await reader.ReadAsync().ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var list = JsonSerializer.Deserialize<List<string>>(reader.GetString(0)) ?? [];
+        return new FollowedArtistsDto
+        {
+            Artists = list,
+            UpdatedAt = reader.GetInt64(1)
+        };
+    }
+
+    public async Task<FollowedArtistsDto> UpsertFollowedArtistsAsync(Guid userId, FollowedArtistsDto dto)
+    {
+        var uid = userId.ToString("D");
+        var ts = dto.UpdatedAt > 0 ? dto.UpdatedAt : NowMs();
+        var json = JsonSerializer.Serialize(dto.Artists.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO followed_artists (user_id, artists_json, updated_at)
+                VALUES ($uid, $json, $updated_at)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    artists_json = excluded.artists_json,
+                    updated_at = excluded.updated_at
+                WHERE excluded.updated_at >= followed_artists.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("$uid", uid);
+            cmd.Parameters.AddWithValue("$json", json);
+            cmd.Parameters.AddWithValue("$updated_at", ts);
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+
+        return (await GetFollowedArtistsAsync(userId).ConfigureAwait(false)) ?? dto;
     }
 
     public async Task<List<MediaRequestDto>> GetAllMediaRequestsAsync()
