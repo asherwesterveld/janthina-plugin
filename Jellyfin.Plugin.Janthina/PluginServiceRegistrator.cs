@@ -1,4 +1,5 @@
 using Jellyfin.Plugin.Janthina.Data;
+using Jellyfin.Plugin.Janthina.Services;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Plugins;
@@ -19,5 +20,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             var dbPath = Path.Combine(paths.DataPath, "plugins", "Janthina", "janthina.db");
             return new JanthinaStore(dbPath);
         });
+        serviceCollection.AddSingleton<AudioMuseClient>();
     }
 }

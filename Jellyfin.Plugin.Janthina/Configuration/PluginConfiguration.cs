@@ -17,5 +17,7 @@ public class PluginConfiguration : BasePluginConfiguration
 
     public string AudioMuseBaseUrl { get; set; } = string.Empty;
 
+    public string AudioMuseApiToken { get; set; } = string.Empty;
+
     public int TombstoneRetentionDays { get; set; } = 90;
 }

@@ -8,3 +8,5 @@ dist/
 *.db-wal
 *.db-shm
 .direnv/
+# Local homelab deploy helper (not for the public repo)
+/deploy-to-jellyfin.sh

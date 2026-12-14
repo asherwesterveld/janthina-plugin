@@ -50,6 +50,12 @@
           </div>
 
           <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="AudioMuseApiToken">AudioMuse-AI Bearer Token (optional)</label>
+            <input id="AudioMuseApiToken" name="AudioMuseApiToken" type="password" is="emby-input" />
+            <div class="fieldDescription">Bearer token (API_TOKEN) when AudioMuse-AI runs with AUTH_ENABLED=true.</div>
+          </div>
+
+          <div class="inputContainer">
             <label class="inputLabel inputLabelUnfocused" for="TombstoneRetentionDays">Tombstone Retention (days)</label>
             <input id="TombstoneRetentionDays" name="TombstoneRetentionDays" type="number" min="7" max="365" is="emby-input" />
             <div class="fieldDescription">How long deleted podcast subscriptions are retained as tombstones for multi-device sync.</div>
@@ -77,6 +83,7 @@
           document.querySelector('#EnablePreferencesSync').checked = config.EnablePreferencesSync !== false;
           document.querySelector('#EnableMediaRequests').checked = config.EnableMediaRequests !== false;
           document.querySelector('#AudioMuseBaseUrl').value = config.AudioMuseBaseUrl || '';
+          document.querySelector('#AudioMuseApiToken').value = config.AudioMuseApiToken || '';
           document.querySelector('#TombstoneRetentionDays').value = config.TombstoneRetentionDays || 90;
           Dashboard.hideLoadingMsg();
         });
@@ -91,6 +98,7 @@
           config.EnablePreferencesSync = document.querySelector('#EnablePreferencesSync').checked;
           config.EnableMediaRequests = document.querySelector('#EnableMediaRequests').checked;
           config.AudioMuseBaseUrl = document.querySelector('#AudioMuseBaseUrl').value.trim();
+          config.AudioMuseApiToken = document.querySelector('#AudioMuseApiToken').value.trim();
           config.TombstoneRetentionDays = parseInt(document.querySelector('#TombstoneRetentionDays').value, 10) || 90;
           ApiClient.updatePluginConfiguration(JanthinaConfig.pluginUniqueId, config).then(function (result) {
             Dashboard.processPluginConfigurationUpdateResult(result);

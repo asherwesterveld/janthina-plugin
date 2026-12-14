@@ -4,6 +4,7 @@ using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Janthina.Data;
 using Jellyfin.Plugin.Janthina.Models;
+using Jellyfin.Plugin.Janthina.Services;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
@@ -22,17 +23,20 @@ public class JanthinaController : ControllerBase
     private readonly ILibraryManager _libraryManager;
     private readonly IUserManager _userManager;
     private readonly IUserDataManager _userDataManager;
+    private readonly AudioMuseClient _audioMuse;
 
     public JanthinaController(
         JanthinaStore store,
         ILibraryManager libraryManager,
         IUserManager userManager,
-        IUserDataManager userDataManager)
+        IUserDataManager userDataManager,
+        AudioMuseClient audioMuse)
     {
         _store = store;
         _libraryManager = libraryManager;
         _userManager = userManager;
         _userDataManager = userDataManager;
+        _audioMuse = audioMuse;
     }
 
     private bool TryGetUserId(out Guid userId)
@@ -162,23 +166,39 @@ public class JanthinaController : ControllerBase
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
-        var query = new InternalItemsQuery(user)
+        var favs = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            IsFavorite = true,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = safeLimit
+        }).OfType<Audio>();
+
+        var topPlayed = _libraryManager.GetItemList(new InternalItemsQuery(user)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
             OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending), (ItemSortBy.Random, SortOrder.Ascending)],
             Limit = safeLimit
-        };
+        }).OfType<Audio>();
 
-        var items = _libraryManager.GetItemList(query)
-            .OfType<Audio>()
-            .Select(MapMixItem)
-            .ToList();
+        var discovery = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = safeLimit
+        }).OfType<Audio>();
+
+        var blended = InterleaveTracks(favs, topPlayed, discovery);
+        var items = SpreadByArtist(blended, safeLimit).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
-            Name = "Supermix",
+            Name = "My Supermix",
             MixType = "supermix",
+            Source = "jellyfin",
             GeneratedAtMs = JanthinaStore.NowMs(),
             Items = items
         });
@@ -205,31 +225,74 @@ public class JanthinaController : ControllerBase
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
             IsFavorite = true,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
             Limit = 500
         };
 
-        var items = _libraryManager.GetItemList(query)
+        var candidates = _libraryManager.GetItemList(query)
             .OfType<Audio>()
             .Where(a =>
             {
                 var data = _userDataManager.GetUserData(user, a);
                 return data?.LastPlayedDate == null || data.LastPlayedDate < cutoff;
-            })
-            .Take(safeLimit)
-            .Select(MapMixItem)
-            .ToList();
+            });
+
+        var items = SpreadByArtist(candidates, safeLimit).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
             Name = "Forgotten Favorites",
             MixType = "forgotten-favorites",
+            Source = "jellyfin",
+            GeneratedAtMs = JanthinaStore.NowMs(),
+            Items = items
+        });
+    }
+
+    [HttpGet("mixes/recently-discovered")]
+    public ActionResult<SmartMixResponse> GetRecentlyDiscovered([FromQuery] int limit = 40)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var safeLimit = Math.Clamp(limit, 1, 200);
+        var recent = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.DateCreated, SortOrder.Descending)],
+            Limit = safeLimit * 5
+        }).OfType<Audio>().ToList();
+
+        var lowPlay = recent.Where(a =>
+        {
+            var data = _userDataManager.GetUserData(user, a);
+            return (data?.PlayCount ?? 0) <= 2;
+        });
+
+        var candidates = lowPlay.Concat(recent);
+        var items = SpreadByArtist(candidates, safeLimit).Select(MapMixItem).ToList();
+
+        return Ok(new SmartMixResponse
+        {
+            Name = "Recently Discovered",
+            MixType = "recently-discovered",
+            Source = "jellyfin",
             GeneratedAtMs = JanthinaStore.NowMs(),
             Items = items
         });
     }
 
     [HttpGet("mixes/instant")]
-    public ActionResult<SmartMixResponse> GetInstantMix(
+    public async Task<ActionResult<SmartMixResponse>> GetInstantMix(
         [FromQuery] Guid seedItemId,
         [FromQuery] int limit = 40)
     {
@@ -251,28 +314,133 @@ public class JanthinaController : ControllerBase
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
-        var query = new InternalItemsQuery(user)
+        var cfg = Plugin.Instance?.Configuration;
+        var audioMuseTracks = new List<Audio>();
+        var seenIds = new HashSet<Guid> { seedItemId };
+
+        if (!string.IsNullOrWhiteSpace(cfg?.AudioMuseBaseUrl))
+        {
+            var similarIds = await _audioMuse.GetSimilarTrackIdsAsync(
+                cfg.AudioMuseBaseUrl,
+                cfg.AudioMuseApiToken,
+                seedItemId,
+                safeLimit,
+                HttpContext.RequestAborted).ConfigureAwait(false);
+
+            foreach (var id in similarIds)
+            {
+                if (!seenIds.Add(id))
+                {
+                    continue;
+                }
+
+                if (_libraryManager.GetItemById(id) is Audio audio)
+                {
+                    audioMuseTracks.Add(audio);
+                }
+            }
+        }
+
+        if (audioMuseTracks.Count >= 5)
+        {
+            return Ok(new SmartMixResponse
+            {
+                Name = $"Mix based on {seed.Name}",
+                MixType = "instant",
+                Source = "audiomuse",
+                GeneratedAtMs = JanthinaStore.NowMs(),
+                Items = audioMuseTracks.Take(safeLimit).Select(MapMixItem).ToList()
+            });
+        }
+
+        var genreMatches = _libraryManager.GetItemList(new InternalItemsQuery(user)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
             Genres = seed.Genres,
             OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
-            Limit = safeLimit
-        };
+            Limit = safeLimit * 2
+        })
+        .OfType<Audio>()
+        .Where(a => seenIds.Add(a.Id));
 
-        var items = _libraryManager.GetItemList(query)
-            .OfType<Audio>()
-            .Where(a => a.Id != seedItemId)
-            .Select(MapMixItem)
-            .ToList();
+        var jfSpread = SpreadByArtist(genreMatches, safeLimit - audioMuseTracks.Count);
+        var combined = audioMuseTracks.Concat(jfSpread).Take(safeLimit).Select(MapMixItem).ToList();
+        var source = audioMuseTracks.Count > 0 ? "hybrid" : "jellyfin";
 
         return Ok(new SmartMixResponse
         {
             Name = $"Mix based on {seed.Name}",
             MixType = "instant",
+            Source = source,
             GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = items
+            Items = combined
         });
+    }
+
+    private static IEnumerable<Audio> InterleaveTracks(
+        IEnumerable<Audio> a,
+        IEnumerable<Audio> b,
+        IEnumerable<Audio> c)
+    {
+        using var ea = a.GetEnumerator();
+        using var eb = b.GetEnumerator();
+        using var ec = c.GetEnumerator();
+        var hasAny = true;
+        while (hasAny)
+        {
+            hasAny = false;
+            if (ea.MoveNext())
+            {
+                hasAny = true;
+                yield return ea.Current;
+            }
+            if (eb.MoveNext())
+            {
+                hasAny = true;
+                yield return eb.Current;
+            }
+            if (ec.MoveNext())
+            {
+                hasAny = true;
+                yield return ec.Current;
+            }
+        }
+    }
+
+    private static List<Audio> SpreadByArtist(
+        IEnumerable<Audio> candidates,
+        int limit,
+        int maxPerArtist = 3)
+    {
+        var result = new List<Audio>(limit);
+        var seenTracks = new HashSet<Guid>();
+        var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var track in candidates)
+        {
+            if (result.Count >= limit)
+            {
+                break;
+            }
+
+            if (!seenTracks.Add(track.Id))
+            {
+                continue;
+            }
+
+            var artistKey = track.Artists.FirstOrDefault() ?? track.AlbumArtists.FirstOrDefault() ?? string.Empty;
+            var count = artistCounts.GetValueOrDefault(artistKey, 0);
+            if (!string.IsNullOrEmpty(artistKey) && count >= maxPerArtist)
+            {
+                continue;
+            }
+
+            artistCounts[artistKey] = count + 1;
+            result.Add(track);
+        }
+
+        return result;
     }
 
     private static SmartMixItemDto MapMixItem(Audio audio) => new()

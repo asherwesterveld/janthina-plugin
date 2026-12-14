@@ -90,6 +90,7 @@ public sealed class SmartMixItemDto
     public string Artist { get; set; } = string.Empty;
     public string? Album { get; set; }
     public Guid? AlbumId { get; set; }
+    public Guid? ArtistId { get; set; }
     public long? RunTimeTicks { get; set; }
 }
 
@@ -97,6 +98,7 @@ public sealed class SmartMixResponse
 {
     public string Name { get; set; } = string.Empty;
     public string MixType { get; set; } = string.Empty;
+    public string Source { get; set; } = "jellyfin";
     public long GeneratedAtMs { get; set; }
     public List<SmartMixItemDto> Items { get; set; } = [];
 }
