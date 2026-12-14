@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Jellyfin.Plugin.Janthina.Configuration;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
@@ -17,6 +20,48 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         : base(applicationPaths, xmlSerializer)
     {
         Instance = this;
+        EnsureThumbImage();
+    }
+
+    private static void EnsureThumbImage()
+    {
+        try
+        {
+            var assembly = Assembly.GetExecutingAssembly();
+            var pluginDir = Path.GetDirectoryName(assembly.Location);
+            if (string.IsNullOrEmpty(pluginDir))
+            {
+                return;
+            }
+
+            var thumbPath = Path.Combine(pluginDir, "thumb.png");
+            if (!File.Exists(thumbPath))
+            {
+                using var stream = assembly.GetManifestResourceStream("Jellyfin.Plugin.Janthina.thumb.png");
+                if (stream is not null)
+                {
+                    using var file = File.Create(thumbPath);
+                    stream.CopyTo(file);
+                }
+            }
+
+            var metaPath = Path.Combine(pluginDir, "meta.json");
+            if (File.Exists(metaPath))
+            {
+                var node = JsonNode.Parse(File.ReadAllText(metaPath)) as JsonObject;
+                if (node is not null && node["imagePath"] is null)
+                {
+                    node["imagePath"] = "thumb.png";
+                    File.WriteAllText(
+                        metaPath,
+                        node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                }
+            }
+        }
+        catch
+        {
+            // Never fail plugin loading if writing thumb.png or meta.json is restricted.
+        }
     }
 
     public static Plugin? Instance { get; private set; }
