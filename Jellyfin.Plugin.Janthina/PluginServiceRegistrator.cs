@@ -21,5 +21,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             return new JanthinaStore(dbPath);
         });
         serviceCollection.AddSingleton<AudioMuseClient>();
+        serviceCollection.AddSingleton<GoogleSheetsSyncClient>();
     }
 }

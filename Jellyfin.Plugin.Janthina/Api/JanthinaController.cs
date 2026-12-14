@@ -24,19 +24,22 @@ public class JanthinaController : ControllerBase
     private readonly IUserManager _userManager;
     private readonly IUserDataManager _userDataManager;
     private readonly AudioMuseClient _audioMuse;
+    private readonly GoogleSheetsSyncClient _sheets;
 
     public JanthinaController(
         JanthinaStore store,
         ILibraryManager libraryManager,
         IUserManager userManager,
         IUserDataManager userDataManager,
-        AudioMuseClient audioMuse)
+        AudioMuseClient audioMuse,
+        GoogleSheetsSyncClient sheets)
     {
         _store = store;
         _libraryManager = libraryManager;
         _userManager = userManager;
         _userDataManager = userDataManager;
         _audioMuse = audioMuse;
+        _sheets = sheets;
     }
 
     private bool TryGetUserId(out Guid userId)
@@ -135,8 +138,32 @@ public class JanthinaController : ControllerBase
             return BadRequest("Title is required.");
         }
 
-        var created = await _store.CreateMediaRequestAsync(userId, dto).ConfigureAwait(false);
+        var username = _userManager.GetUserById(userId)?.Username;
+        var created = await _store.CreateMediaRequestAsync(userId, dto, username).ConfigureAwait(false);
+        var cfg = Plugin.Instance?.Configuration;
+        _ = _sheets.PushUpsertAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, created);
         return Created($"Janthina/requests/{created.Id}", created);
+    }
+
+    [HttpPut("requests/{id}")]
+    public async Task<ActionResult<MediaRequestDto>> UpdateRequest(
+        [FromRoute] string id,
+        [FromBody] UpdateMediaRequestDto dto)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var updated = await _store.UpdateMediaRequestAsync(userId, id, dto).ConfigureAwait(false);
+        if (updated is null)
+        {
+            return NotFound();
+        }
+
+        var cfg = Plugin.Instance?.Configuration;
+        _ = _sheets.PushUpsertAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, updated);
+        return Ok(updated);
     }
 
     [HttpDelete("requests/{id}")]
@@ -148,7 +175,102 @@ public class JanthinaController : ControllerBase
         }
 
         var deleted = await _store.DeleteMediaRequestAsync(userId, id).ConfigureAwait(false);
-        return deleted ? NoContent() : NotFound();
+        if (!deleted)
+        {
+            return NotFound();
+        }
+
+        var cfg = Plugin.Instance?.Configuration;
+        _ = _sheets.PushDeleteAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, id);
+        return NoContent();
+    }
+
+    [HttpPost("requests/sync-sheet")]
+    public async Task<ActionResult<List<MediaRequestDto>>> SyncRequestsWithSheet()
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        await PullAndPushSheetAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+        return Ok(await _store.GetMediaRequestsAsync(userId).ConfigureAwait(false));
+    }
+
+    [HttpGet("admin/requests")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<ActionResult<List<MediaRequestDto>>> GetAdminRequests([FromQuery] bool sync = false)
+    {
+        if (sync)
+        {
+            await PullAndPushSheetAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+        }
+
+        return Ok(await _store.GetAllMediaRequestsAsync().ConfigureAwait(false));
+    }
+
+    [HttpPut("admin/requests/{id}")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<ActionResult<MediaRequestDto>> UpdateAdminRequest(
+        [FromRoute] string id,
+        [FromBody] UpdateMediaRequestDto dto)
+    {
+        var updated = await _store.UpdateMediaRequestAsync(Guid.Empty, id, dto, isAdmin: true).ConfigureAwait(false);
+        if (updated is null)
+        {
+            return NotFound();
+        }
+
+        var cfg = Plugin.Instance?.Configuration;
+        _ = _sheets.PushUpsertAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, updated);
+        return Ok(updated);
+    }
+
+    [HttpDelete("admin/requests/{id}")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<IActionResult> DeleteAdminRequest([FromRoute] string id)
+    {
+        var deleted = await _store.DeleteMediaRequestAsync(Guid.Empty, id, isAdmin: true).ConfigureAwait(false);
+        if (!deleted)
+        {
+            return NotFound();
+        }
+
+        var cfg = Plugin.Instance?.Configuration;
+        _ = _sheets.PushDeleteAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, id);
+        return NoContent();
+    }
+
+    private async Task PullAndPushSheetAsync(CancellationToken ct)
+    {
+        var cfg = Plugin.Instance?.Configuration;
+        if (string.IsNullOrWhiteSpace(cfg?.GoogleSheetsWebhookUrl))
+        {
+            return;
+        }
+
+        var statuses = await _sheets.PullStatusesAsync(
+            cfg.GoogleSheetsWebhookUrl,
+            cfg.GoogleSheetsWebhookSecret,
+            ct).ConfigureAwait(false);
+
+        if (statuses.Count > 0)
+        {
+            await _store.ApplySheetStatusUpdatesAsync(statuses).ConfigureAwait(false);
+        }
+
+        var all = await _store.GetAllMediaRequestsAsync().ConfigureAwait(false);
+        foreach (var item in all)
+        {
+            if (!statuses.ContainsKey(item.Id))
+            {
+                await _sheets.PushUpsertAsync(
+                    cfg.GoogleSheetsWebhookUrl,
+                    cfg.GoogleSheetsWebhookSecret,
+                    item,
+                    ct).ConfigureAwait(false);
+            }
+        }
     }
 
     [HttpGet("mixes/catalog")]

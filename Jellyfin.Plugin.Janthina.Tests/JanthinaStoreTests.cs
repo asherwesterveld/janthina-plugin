@@ -1,5 +1,6 @@
 using Jellyfin.Plugin.Janthina.Data;
 using Jellyfin.Plugin.Janthina.Models;
+using Jellyfin.Plugin.Janthina.Services;
 using Xunit;
 
 namespace Jellyfin.Plugin.Janthina.Tests;
@@ -215,5 +216,52 @@ public sealed class JanthinaStoreTests : IDisposable
         Assert.False(await _store.DeleteMediaRequestAsync(userB, created.Id));
         Assert.True(await _store.DeleteMediaRequestAsync(userA, created.Id));
         Assert.Empty(await _store.GetMediaRequestsAsync(userA));
+    }
+
+    [Fact]
+    public async Task MediaRequests_UpdateAndApplySheetStatuses()
+    {
+        var userA = Guid.NewGuid();
+        var userB = Guid.NewGuid();
+
+        var created = await _store.CreateMediaRequestAsync(
+            userA,
+            new CreateMediaRequestDto
+            {
+                Title = "Original",
+                Artist = "Band",
+                Notes = "FLAC preferred"
+            },
+            username: "asher");
+
+        Assert.Equal("asher", created.Username);
+        Assert.Equal("FLAC preferred", created.Notes);
+
+        // User B cannot update User A's request unless admin.
+        Assert.Null(await _store.UpdateMediaRequestAsync(
+            userB,
+            created.Id,
+            new UpdateMediaRequestDto { Title = "Hacked" }));
+
+        var updated = await _store.UpdateMediaRequestAsync(
+            userA,
+            created.Id,
+            new UpdateMediaRequestDto { Title = "Edited Title", Notes = "Deluxe edition" });
+        Assert.NotNull(updated);
+        Assert.Equal("Edited Title", updated.Title);
+        Assert.Equal("Deluxe edition", updated.Notes);
+
+        var applied = await _store.ApplySheetStatusUpdatesAsync(new Dictionary<string, string>
+        {
+            [created.Id] = "fulfilled"
+        });
+        Assert.Equal(1, applied);
+
+        var list = await _store.GetMediaRequestsAsync(userA);
+        Assert.Equal("fulfilled", list[0].Status);
+
+        var parsed = GoogleSheetsSyncClient.ParseStatusMap("{\"statuses\":{\"abc\":\"fulfilled\",\"def\":\"pending\"}}");
+        Assert.Equal("fulfilled", parsed["abc"]);
+        Assert.Equal("pending", parsed["def"]);
     }
 }

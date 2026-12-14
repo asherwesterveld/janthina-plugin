@@ -56,6 +56,18 @@
           </div>
 
           <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="GoogleSheetsWebhookUrl">Google Sheets Web App URL (optional)</label>
+            <input id="GoogleSheetsWebhookUrl" name="GoogleSheetsWebhookUrl" type="url" is="emby-input" />
+            <div class="fieldDescription">Apps Script Web App URL for two-way Media Requests sync (see google-apps-script/Code.gs).</div>
+          </div>
+
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="GoogleSheetsWebhookSecret">Google Sheets Webhook Secret (optional)</label>
+            <input id="GoogleSheetsWebhookSecret" name="GoogleSheetsWebhookSecret" type="password" is="emby-input" />
+            <div class="fieldDescription">Optional shared secret matching SECRET in your Google Apps Script.</div>
+          </div>
+
+          <div class="inputContainer">
             <label class="inputLabel inputLabelUnfocused" for="TombstoneRetentionDays">Tombstone Retention (days)</label>
             <input id="TombstoneRetentionDays" name="TombstoneRetentionDays" type="number" min="7" max="365" is="emby-input" />
             <div class="fieldDescription">How long deleted podcast subscriptions are retained as tombstones for multi-device sync.</div>
@@ -67,6 +79,16 @@
             </button>
           </div>
         </form>
+
+        <div style="margin-top: 2em;">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom: 0.75em;">
+            <h2 style="margin:0;">Media Requests</h2>
+            <button id="SyncSheetBtn" type="button" is="emby-button" class="raised emby-button">
+              <span>Sync with Google Sheet</span>
+            </button>
+          </div>
+          <div id="RequestsList" style="overflow-x:auto;">Loading requests…</div>
+        </div>
       </div>
     </div>
 
@@ -74,6 +96,69 @@
       var JanthinaConfig = {
         pluginUniqueId: '7a9b4c2e-8f1d-4e5a-9b3c-6d2f1a8e4c70'
       };
+
+      function loadAdminRequests(syncSheet) {
+        var container = document.querySelector('#RequestsList');
+        var url = ApiClient.getUrl('Janthina/admin/requests', syncSheet ? { sync: true } : {});
+        ApiClient.fetch({ url: url, type: 'GET', dataType: 'json' }).then(function (items) {
+          if (!items || !items.length) {
+            container.innerHTML = '<p style="opacity:0.7;">No media requests yet.</p>';
+            return;
+          }
+          var html = '<table class="tblConnections" style="width:100%; border-collapse:collapse;"><thead><tr>' +
+            '<th style="text-align:left;padding:6px;">Title</th>' +
+            '<th style="text-align:left;padding:6px;">Artist</th>' +
+            '<th style="text-align:left;padding:6px;">User</th>' +
+            '<th style="text-align:left;padding:6px;">Notes</th>' +
+            '<th style="text-align:left;padding:6px;">Status</th>' +
+            '<th style="text-align:right;padding:6px;">Actions</th>' +
+            '</tr></thead><tbody>';
+          items.forEach(function (r) {
+            var title = r.Title || r.title || '';
+            var artist = r.Artist || r.artist || '';
+            var user = r.Username || r.username || '';
+            var notes = r.Notes || r.notes || '';
+            var status = r.Status || r.status || 'pending';
+            var id = r.Id || r.id || '';
+            var nextStatus = status === 'fulfilled' ? 'pending' : 'fulfilled';
+            var btnLabel = status === 'fulfilled' ? 'Reopen' : 'Mark Fulfilled';
+            html += '<tr style="border-top:1px solid rgba(255,255,255,0.1);">' +
+              '<td style="padding:6px;">' + title + '</td>' +
+              '<td style="padding:6px;">' + artist + '</td>' +
+              '<td style="padding:6px;">' + user + '</td>' +
+              '<td style="padding:6px;">' + notes + '</td>' +
+              '<td style="padding:6px;"><strong>' + status + '</strong></td>' +
+              '<td style="padding:6px;text-align:right;white-space:nowrap;">' +
+              '<button type="button" class="emby-button raised" style="margin-right:6px;" onclick="toggleReqStatus(\'' + id + '\',\'' + nextStatus + '\')">' + btnLabel + '</button>' +
+              '<button type="button" class="emby-button raised" onclick="deleteAdminReq(\'' + id + '\')">Delete</button>' +
+              '</td></tr>';
+          });
+          html += '</tbody></table>';
+          container.innerHTML = html;
+        }).catch(function () {
+          container.innerHTML = '<p style="opacity:0.7;">Could not load requests.</p>';
+        });
+      }
+
+      window.toggleReqStatus = function (id, nextStatus) {
+        ApiClient.fetch({
+          url: ApiClient.getUrl('Janthina/admin/requests/' + encodeURIComponent(id)),
+          type: 'PUT',
+          contentType: 'application/json',
+          data: JSON.stringify({ status: nextStatus })
+        }).then(function () { loadAdminRequests(false); });
+      };
+
+      window.deleteAdminReq = function (id) {
+        ApiClient.fetch({
+          url: ApiClient.getUrl('Janthina/admin/requests/' + encodeURIComponent(id)),
+          type: 'DELETE'
+        }).then(function () { loadAdminRequests(false); });
+      };
+
+      document.querySelector('#SyncSheetBtn').addEventListener('click', function () {
+        loadAdminRequests(true);
+      });
 
       document.querySelector('#JanthinaConfigPage').addEventListener('pageshow', function () {
         Dashboard.showLoadingMsg();
@@ -84,8 +169,11 @@
           document.querySelector('#EnableMediaRequests').checked = config.EnableMediaRequests !== false;
           document.querySelector('#AudioMuseBaseUrl').value = config.AudioMuseBaseUrl || '';
           document.querySelector('#AudioMuseApiToken').value = config.AudioMuseApiToken || '';
+          document.querySelector('#GoogleSheetsWebhookUrl').value = config.GoogleSheetsWebhookUrl || '';
+          document.querySelector('#GoogleSheetsWebhookSecret').value = config.GoogleSheetsWebhookSecret || '';
           document.querySelector('#TombstoneRetentionDays').value = config.TombstoneRetentionDays || 90;
           Dashboard.hideLoadingMsg();
+          loadAdminRequests(false);
         });
       });
 
@@ -99,6 +187,8 @@
           config.EnableMediaRequests = document.querySelector('#EnableMediaRequests').checked;
           config.AudioMuseBaseUrl = document.querySelector('#AudioMuseBaseUrl').value.trim();
           config.AudioMuseApiToken = document.querySelector('#AudioMuseApiToken').value.trim();
+          config.GoogleSheetsWebhookUrl = document.querySelector('#GoogleSheetsWebhookUrl').value.trim();
+          config.GoogleSheetsWebhookSecret = document.querySelector('#GoogleSheetsWebhookSecret').value.trim();
           config.TombstoneRetentionDays = parseInt(document.querySelector('#TombstoneRetentionDays').value, 10) || 90;
           ApiClient.updatePluginConfiguration(JanthinaConfig.pluginUniqueId, config).then(function (result) {
             Dashboard.processPluginConfigurationUpdateResult(result);

@@ -78,8 +78,11 @@ public sealed class JanthinaStore : IDisposable
                 kind TEXT NOT NULL,
                 external_id TEXT,
                 source_url TEXT,
+                notes TEXT,
+                username TEXT,
                 status TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_podcast_subs_user_updated
@@ -90,6 +93,32 @@ public sealed class JanthinaStore : IDisposable
                 ON media_requests (user_id, created_at);
             """;
         cmd.ExecuteNonQuery();
+
+        EnsureColumnExists(conn, "media_requests", "notes", "TEXT");
+        EnsureColumnExists(conn, "media_requests", "username", "TEXT");
+        EnsureColumnExists(conn, "media_requests", "updated_at", "INTEGER NOT NULL DEFAULT 0");
+    }
+
+    private static void EnsureColumnExists(
+        SqliteConnection conn,
+        string table,
+        string column,
+        string definition)
+    {
+        using var check = conn.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({table});";
+        using var reader = check.ExecuteReader();
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        using var alter = conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition};";
+        alter.ExecuteNonQuery();
     }
 
     private SqliteConnection OpenConnection()
@@ -355,7 +384,7 @@ public sealed class JanthinaStore : IDisposable
         await conn.OpenAsync().ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, title, artist, album, kind, external_id, source_url, status, created_at
+            SELECT id, title, artist, album, kind, external_id, source_url, notes, username, status, created_at, updated_at
             FROM media_requests
             WHERE user_id = $uid
             ORDER BY created_at DESC;
@@ -365,24 +394,58 @@ public sealed class JanthinaStore : IDisposable
         await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
         while (await reader.ReadAsync().ConfigureAwait(false))
         {
-            results.Add(new MediaRequestDto
-            {
-                Id = reader.GetString(0),
-                Title = reader.GetString(1),
-                Artist = reader.GetString(2),
-                Album = reader.IsDBNull(3) ? null : reader.GetString(3),
-                Kind = reader.GetString(4),
-                ExternalId = reader.IsDBNull(5) ? null : reader.GetString(5),
-                SourceUrl = reader.IsDBNull(6) ? null : reader.GetString(6),
-                Status = reader.GetString(7),
-                CreatedAt = reader.GetInt64(8)
-            });
+            results.Add(ReadMediaRequest(reader));
         }
 
         return results;
     }
 
-    public async Task<MediaRequestDto> CreateMediaRequestAsync(Guid userId, CreateMediaRequestDto dto)
+    public async Task<List<MediaRequestDto>> GetAllMediaRequestsAsync()
+    {
+        var results = new List<MediaRequestDto>();
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, title, artist, album, kind, external_id, source_url, notes, username, status, created_at, updated_at
+            FROM media_requests
+            ORDER BY created_at DESC;
+            """;
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            results.Add(ReadMediaRequest(reader));
+        }
+
+        return results;
+    }
+
+    private static MediaRequestDto ReadMediaRequest(SqliteDataReader reader)
+    {
+        var createdAt = reader.GetInt64(10);
+        var updatedAt = reader.GetInt64(11);
+        return new MediaRequestDto
+        {
+            Id = reader.GetString(0),
+            Title = reader.GetString(1),
+            Artist = reader.GetString(2),
+            Album = reader.IsDBNull(3) ? null : reader.GetString(3),
+            Kind = reader.GetString(4),
+            ExternalId = reader.IsDBNull(5) ? null : reader.GetString(5),
+            SourceUrl = reader.IsDBNull(6) ? null : reader.GetString(6),
+            Notes = reader.IsDBNull(7) ? null : reader.GetString(7),
+            Username = reader.IsDBNull(8) ? null : reader.GetString(8),
+            Status = reader.GetString(9),
+            CreatedAt = createdAt,
+            UpdatedAt = updatedAt > 0 ? updatedAt : createdAt
+        };
+    }
+
+    public async Task<MediaRequestDto> CreateMediaRequestAsync(
+        Guid userId,
+        CreateMediaRequestDto dto,
+        string? username = null)
     {
         var id = Guid.NewGuid().ToString("N");
         var now = NowMs();
@@ -395,8 +458,11 @@ public sealed class JanthinaStore : IDisposable
             Kind = string.IsNullOrWhiteSpace(dto.Kind) ? "music" : dto.Kind,
             ExternalId = dto.ExternalId,
             SourceUrl = dto.SourceUrl,
+            Notes = dto.Notes,
+            Username = username,
             Status = "pending",
-            CreatedAt = now
+            CreatedAt = now,
+            UpdatedAt = now
         };
 
         await _writeLock.WaitAsync().ConfigureAwait(false);
@@ -407,9 +473,9 @@ public sealed class JanthinaStore : IDisposable
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 INSERT INTO media_requests (
-                    id, user_id, title, artist, album, kind, external_id, source_url, status, created_at
+                    id, user_id, title, artist, album, kind, external_id, source_url, notes, username, status, created_at, updated_at
                 ) VALUES (
-                    $id, $uid, $title, $artist, $album, $kind, $external_id, $source_url, $status, $created_at
+                    $id, $uid, $title, $artist, $album, $kind, $external_id, $source_url, $notes, $username, $status, $created_at, $updated_at
                 );
                 """;
             cmd.Parameters.AddWithValue("$id", item.Id);
@@ -420,8 +486,11 @@ public sealed class JanthinaStore : IDisposable
             cmd.Parameters.AddWithValue("$kind", item.Kind);
             cmd.Parameters.AddWithValue("$external_id", (object?)item.ExternalId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$source_url", (object?)item.SourceUrl ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$notes", (object?)item.Notes ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$username", (object?)item.Username ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$status", item.Status);
             cmd.Parameters.AddWithValue("$created_at", item.CreatedAt);
+            cmd.Parameters.AddWithValue("$updated_at", item.UpdatedAt);
             await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
         }
         finally
@@ -432,7 +501,124 @@ public sealed class JanthinaStore : IDisposable
         return item;
     }
 
-    public async Task<bool> DeleteMediaRequestAsync(Guid userId, string id)
+    public async Task<MediaRequestDto?> UpdateMediaRequestAsync(
+        Guid userId,
+        string id,
+        UpdateMediaRequestDto dto,
+        bool isAdmin = false)
+    {
+        var now = NowMs();
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+
+            await using var selectCmd = conn.CreateCommand();
+            selectCmd.CommandText = isAdmin
+                ? "SELECT id, title, artist, album, kind, external_id, source_url, notes, username, status, created_at, updated_at FROM media_requests WHERE id = $id;"
+                : "SELECT id, title, artist, album, kind, external_id, source_url, notes, username, status, created_at, updated_at FROM media_requests WHERE id = $id AND user_id = $uid;";
+            selectCmd.Parameters.AddWithValue("$id", id);
+            if (!isAdmin)
+            {
+                selectCmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+            }
+
+            MediaRequestDto? existing;
+            await using (var reader = await selectCmd.ExecuteReaderAsync().ConfigureAwait(false))
+            {
+                existing = await reader.ReadAsync().ConfigureAwait(false)
+                    ? ReadMediaRequest(reader)
+                    : null;
+            }
+
+            if (existing is null)
+            {
+                return null;
+            }
+
+            var updated = new MediaRequestDto
+            {
+                Id = existing.Id,
+                Title = string.IsNullOrWhiteSpace(dto.Title) ? existing.Title : dto.Title.Trim(),
+                Artist = dto.Artist ?? existing.Artist,
+                Album = dto.Album ?? existing.Album,
+                Kind = string.IsNullOrWhiteSpace(dto.Kind) ? existing.Kind : dto.Kind.Trim(),
+                ExternalId = existing.ExternalId,
+                SourceUrl = existing.SourceUrl,
+                Notes = dto.Notes ?? existing.Notes,
+                Username = existing.Username,
+                Status = string.IsNullOrWhiteSpace(dto.Status) ? existing.Status : dto.Status.Trim().ToLowerInvariant(),
+                CreatedAt = existing.CreatedAt,
+                UpdatedAt = now
+            };
+
+            await using var updateCmd = conn.CreateCommand();
+            updateCmd.CommandText = """
+                UPDATE media_requests
+                SET title = $title, artist = $artist, album = $album, kind = $kind,
+                    notes = $notes, status = $status, updated_at = $updated_at
+                WHERE id = $id;
+                """;
+            updateCmd.Parameters.AddWithValue("$id", updated.Id);
+            updateCmd.Parameters.AddWithValue("$title", updated.Title);
+            updateCmd.Parameters.AddWithValue("$artist", updated.Artist);
+            updateCmd.Parameters.AddWithValue("$album", (object?)updated.Album ?? DBNull.Value);
+            updateCmd.Parameters.AddWithValue("$kind", updated.Kind);
+            updateCmd.Parameters.AddWithValue("$notes", (object?)updated.Notes ?? DBNull.Value);
+            updateCmd.Parameters.AddWithValue("$status", updated.Status);
+            updateCmd.Parameters.AddWithValue("$updated_at", updated.UpdatedAt);
+            await updateCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            return updated;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<int> ApplySheetStatusUpdatesAsync(IReadOnlyDictionary<string, string> statusById)
+    {
+        if (statusById.Count == 0)
+        {
+            return 0;
+        }
+
+        var updatedCount = 0;
+        var now = NowMs();
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync().ConfigureAwait(false);
+
+            foreach (var kv in statusById)
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE media_requests
+                    SET status = $status, updated_at = $updated_at
+                    WHERE id = $id AND status != $status;
+                    """;
+                cmd.Parameters.AddWithValue("$id", kv.Key);
+                cmd.Parameters.AddWithValue("$status", kv.Value);
+                cmd.Parameters.AddWithValue("$updated_at", now);
+                updatedCount += await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+
+        return updatedCount;
+    }
+
+    public async Task<bool> DeleteMediaRequestAsync(Guid userId, string id, bool isAdmin = false)
     {
         await _writeLock.WaitAsync().ConfigureAwait(false);
         try
@@ -440,9 +626,15 @@ public sealed class JanthinaStore : IDisposable
             await using var conn = new SqliteConnection(_connectionString);
             await conn.OpenAsync().ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM media_requests WHERE id = $id AND user_id = $uid;";
+            cmd.CommandText = isAdmin
+                ? "DELETE FROM media_requests WHERE id = $id;"
+                : "DELETE FROM media_requests WHERE id = $id AND user_id = $uid;";
             cmd.Parameters.AddWithValue("$id", id);
-            cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+            if (!isAdmin)
+            {
+                cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+            }
+
             return await cmd.ExecuteNonQueryAsync().ConfigureAwait(false) > 0;
         }
         finally

@@ -1,15 +1,16 @@
 ---
 name: "Janthina"
 guid: "7a9b4c2e-8f1d-4e5a-9b3c-6d2f1a8e4c70"
-version: "0.1.1.0"
+version: "0.1.2.0"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 owner: "janthina"
 overview: "Companion plugin for Janthina: per-user podcast sync, smart mixes, preferences sync, and media requests."
-description: "Optional companion plugin for the Janthina client. Adds cross-device podcast subscriptions and episode state sync, smart mixes (Supermix, On Repeat, Explore Mix, Forgotten Favorites, Artist/Genre/Decade Mixes), synced app preferences, and media request management."
+description: "Optional companion plugin for the Janthina client. Adds cross-device podcast subscriptions and episode state sync, smart mixes (Supermix, On Repeat, Explore Mix, Forgotten Favorites, Artist/Genre/Decade Mixes), synced app preferences, and media request management with two-way Google Sheets sync."
 category: "General"
 artifacts:
   - "Jellyfin.Plugin.Janthina.dll"
 changelog: |
-  - 0.1.1.0: Added AudioMuse Bearer auth, On Repeat, Explore Mix, Artist/Genre/Decade mixes, catalog endpoint, and per-album diversity cap
+  - 0.1.2.0: Added two-way Google Sheets sync, request editing/fulfillment, and Dashboard Media Requests table
+  - 0.1.1.0: Added AudioMuse Bearer auth, On Repeat, Explore Mix, Artist/Genre/Decade mixes, catalog, and album cap
   - 0.1.0.0: Initial scaffold for Jellyfin 12.4 (.NET 10)

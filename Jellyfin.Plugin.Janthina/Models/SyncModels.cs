@@ -69,8 +69,11 @@ public sealed class MediaRequestDto
     public string Kind { get; set; } = "music";
     public string? ExternalId { get; set; }
     public string? SourceUrl { get; set; }
+    public string? Notes { get; set; }
+    public string? Username { get; set; }
     public string Status { get; set; } = "pending";
     public long CreatedAt { get; set; }
+    public long UpdatedAt { get; set; }
 }
 
 public sealed class CreateMediaRequestDto
@@ -81,6 +84,17 @@ public sealed class CreateMediaRequestDto
     public string Kind { get; set; } = "music";
     public string? ExternalId { get; set; }
     public string? SourceUrl { get; set; }
+    public string? Notes { get; set; }
+}
+
+public sealed class UpdateMediaRequestDto
+{
+    public string? Title { get; set; }
+    public string? Artist { get; set; }
+    public string? Album { get; set; }
+    public string? Kind { get; set; }
+    public string? Notes { get; set; }
+    public string? Status { get; set; }
 }
 
 public sealed class SmartMixItemDto
