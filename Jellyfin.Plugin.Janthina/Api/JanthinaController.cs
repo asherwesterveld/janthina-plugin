@@ -417,7 +417,7 @@ public class JanthinaController : ControllerBase
             var seen = new HashSet<Guid>();
             foreach (var a in tracks)
             {
-                var artId = a.AlbumEntity?.Id ?? a.Id;
+                var artId = a.AlbumEntity?.Id ?? (a.ParentId != Guid.Empty ? a.ParentId : a.Id);
                 if (seen.Add(artId))
                 {
                     ids.Add(artId);
@@ -450,18 +450,19 @@ public class JanthinaController : ControllerBase
         foreach (var t in topTracks)
         {
             var plays = Math.Max(1, _userDataManager.GetUserData(user, t)?.PlayCount ?? 1);
-            var artistName = t.Artists.FirstOrDefault() ?? t.AlbumArtists.FirstOrDefault();
+            var artistName = (t.Artists ?? []).FirstOrDefault() ?? (t.AlbumArtists ?? []).FirstOrDefault();
             if (!string.IsNullOrWhiteSpace(artistName))
             {
                 var artistObj = _libraryManager.GetArtist(artistName);
                 var existing = artistScores.GetValueOrDefault(artistName);
+                var artId = artistObj?.Id ?? t.AlbumEntity?.Id ?? (t.ParentId != Guid.Empty ? t.ParentId : t.Id);
                 artistScores[artistName] = (
                     existing.Count + plays,
                     existing.ArtistId ?? artistObj?.Id,
-                    existing.ArtId ?? artistObj?.Id ?? t.AlbumEntity?.Id ?? t.Id);
+                    existing.ArtId ?? artId);
             }
 
-            foreach (var g in t.Genres)
+            foreach (var g in t.Genres ?? [])
             {
                 if (!string.IsNullOrWhiteSpace(g))
                 {
@@ -480,7 +481,7 @@ public class JanthinaController : ControllerBase
         {
             var artistId = kv.Value.ArtistId!.Value;
             var previews = ExtractPreviewIds(
-                topTracks.Where(t => (t.Artists.FirstOrDefault() ?? t.AlbumArtists.FirstOrDefault()) == kv.Key));
+                topTracks.Where(t => ((t.Artists ?? []).FirstOrDefault() ?? (t.AlbumArtists ?? []).FirstOrDefault()) == kv.Key));
             cards.Add(new MixCardDto
             {
                 Id = $"artist-{artistId:N}",
@@ -529,6 +530,42 @@ public class JanthinaController : ControllerBase
         return Ok(cards);
     }
 
+    [HttpGet("dislikes")]
+    public async Task<ActionResult<object>> GetDislikes()
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var ids = await _store.GetDislikedTrackIdsAsync(userId).ConfigureAwait(false);
+        return Ok(new { itemIds = ids.ToArray() });
+    }
+
+    [HttpPost("dislikes/{itemId}")]
+    public async Task<ActionResult> AddDislike(string itemId)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        await _store.SetDislikedTrackAsync(userId, itemId, disliked: true).ConfigureAwait(false);
+        return NoContent();
+    }
+
+    [HttpDelete("dislikes/{itemId}")]
+    public async Task<ActionResult> RemoveDislike(string itemId)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        await _store.SetDislikedTrackAsync(userId, itemId, disliked: false).ConfigureAwait(false);
+        return NoContent();
+    }
+
     [HttpGet("mixes/supermix")]
     public ActionResult<SmartMixResponse> GetSupermix([FromQuery] int limit = 50)
     {
@@ -569,8 +606,9 @@ public class JanthinaController : ControllerBase
             Limit = safeLimit * 2
         }).OfType<Audio>();
 
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
         var blended = InterleaveTracks(favs, topPlayed, discovery);
-        var items = SpreadTracks(blended, safeLimit, maxPerArtist: 3, maxPerAlbum: 3).Select(MapMixItem).ToList();
+        var items = SpreadTracks(blended, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
@@ -624,7 +662,8 @@ public class JanthinaController : ControllerBase
                 return data?.LastPlayedDate == null || data.LastPlayedDate < cutoff;
             });
 
-        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3).Select(MapMixItem).ToList();
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
@@ -681,7 +720,8 @@ public class JanthinaController : ControllerBase
             candidates = allTop.Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) >= 1).ToList();
         }
 
-        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 3).Select(MapMixItem).ToList();
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
@@ -723,7 +763,8 @@ public class JanthinaController : ControllerBase
         });
 
         var candidates = lowPlay.Concat(recent);
-        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3).Select(MapMixItem).ToList();
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
 
         return Ok(new SmartMixResponse
         {
@@ -813,9 +854,10 @@ public class JanthinaController : ControllerBase
         }).OfType<Audio>()
         .Where(a => !seedIds.Contains(a.Id) && IsUnheardOrStale(a));
 
-        var amSpread = SpreadTracks(audioMuseCandidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 2);
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
+        var amSpread = SpreadTracks(audioMuseCandidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 2, excludedIds: disliked);
         var source = amSpread.Count >= 10 ? "audiomuse" : (amSpread.Count > 0 ? "hybrid" : "jellyfin");
-        var combined = SpreadTracks(amSpread.Concat(genreCandidates), safeLimit, maxPerArtist: 3, maxPerAlbum: 2);
+        var combined = SpreadTracks(amSpread.Concat(genreCandidates), safeLimit, maxPerArtist: 3, maxPerAlbum: 2, excludedIds: disliked);
 
         return Ok(new SmartMixResponse
         {
@@ -888,9 +930,10 @@ public class JanthinaController : ControllerBase
             Limit = safeLimit * 2
         }).OfType<Audio>();
 
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
         var source = similarTracks.Count >= 5 ? "audiomuse" : (similarTracks.Count > 0 ? "hybrid" : "jellyfin");
         var blended = InterleaveTwo(artistTracks.Take(12), similarTracks.Concat(genrePad));
-        var spread = SpreadTracks(blended, safeLimit, maxPerArtist: 8, maxPerAlbum: 3);
+        var spread = SpreadTracks(blended, safeLimit, maxPerArtist: 8, maxPerAlbum: 3, excludedIds: disliked);
 
         return Ok(new SmartMixResponse
         {
@@ -933,7 +976,8 @@ public class JanthinaController : ControllerBase
             Limit = safeLimit * 3
         }).OfType<Audio>();
 
-        var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3);
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
+        var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked);
         return Ok(new SmartMixResponse
         {
             Name = $"{genre.Trim()} Mix",
@@ -971,7 +1015,8 @@ public class JanthinaController : ControllerBase
             Limit = safeLimit * 3
         }).OfType<Audio>();
 
-        var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3);
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
+        var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked);
         return Ok(new SmartMixResponse
         {
             Name = $"{decade}s Mix",
@@ -1032,6 +1077,7 @@ public class JanthinaController : ControllerBase
             }
         }
 
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
         if (audioMuseTracks.Count >= 5)
         {
             return Ok(new SmartMixResponse
@@ -1040,7 +1086,11 @@ public class JanthinaController : ControllerBase
                 MixType = "instant",
                 Source = "audiomuse",
                 GeneratedAtMs = JanthinaStore.NowMs(),
-                Items = audioMuseTracks.Take(safeLimit).Select(MapMixItem).ToList()
+                Items = audioMuseTracks
+                    .Where(a => !disliked.Contains(a.Id.ToString("N")))
+                    .Take(safeLimit)
+                    .Select(MapMixItem)
+                    .ToList()
             });
         }
 
@@ -1053,10 +1103,15 @@ public class JanthinaController : ControllerBase
             Limit = safeLimit * 2
         })
         .OfType<Audio>()
-        .Where(a => seenIds.Add(a.Id));
+        .Where(a => seenIds.Add(a.Id) && !disliked.Contains(a.Id.ToString("N")));
 
         var jfSpread = SpreadTracks(genreMatches, safeLimit - audioMuseTracks.Count, maxPerArtist: 3, maxPerAlbum: 3);
-        var combined = audioMuseTracks.Concat(jfSpread).Take(safeLimit).Select(MapMixItem).ToList();
+        var combined = audioMuseTracks
+            .Where(a => !disliked.Contains(a.Id.ToString("N")))
+            .Concat(jfSpread)
+            .Take(safeLimit)
+            .Select(MapMixItem)
+            .ToList();
         var source = audioMuseTracks.Count > 0 ? "hybrid" : "jellyfin";
 
         return Ok(new SmartMixResponse
@@ -1124,7 +1179,8 @@ public class JanthinaController : ControllerBase
         IEnumerable<Audio> candidates,
         int limit,
         int maxPerArtist = 3,
-        int maxPerAlbum = 3)
+        int maxPerAlbum = 3,
+        HashSet<string>? excludedIds = null)
     {
         var result = new List<Audio>(limit);
         var seenTracks = new HashSet<Guid>();
@@ -1136,6 +1192,11 @@ public class JanthinaController : ControllerBase
             if (result.Count >= limit)
             {
                 break;
+            }
+
+            if (excludedIds is not null && excludedIds.Contains(track.Id.ToString("N")))
+            {
+                continue;
             }
 
             if (!seenTracks.Add(track.Id))

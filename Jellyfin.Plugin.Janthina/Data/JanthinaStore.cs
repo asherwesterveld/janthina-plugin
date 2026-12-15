@@ -92,6 +92,13 @@ public sealed class JanthinaStore : IDisposable
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS disliked_tracks (
+                user_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, item_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_podcast_subs_user_updated
                 ON podcast_subscriptions (user_id, updated_at);
             CREATE INDEX IF NOT EXISTS idx_episode_states_user_updated
@@ -507,6 +514,68 @@ public sealed class JanthinaStore : IDisposable
         }
 
         return (await GetFollowedArtistsAsync(userId).ConfigureAwait(false)) ?? dto;
+    }
+
+    public async Task<HashSet<string>> GetDislikedTrackIdsAsync(Guid userId)
+    {
+        var uid = userId.ToString("N");
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT item_id FROM disliked_tracks WHERE user_id = $uid;";
+        cmd.Parameters.AddWithValue("$uid", uid);
+
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            var id = reader.GetString(0);
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                set.Add(id);
+            }
+        }
+
+        return set;
+    }
+
+    public async Task SetDislikedTrackAsync(Guid userId, string itemId, bool disliked)
+    {
+        var uid = userId.ToString("N");
+        var normalized = Guid.TryParse(itemId, out var g) ? g.ToString("N") : itemId.Trim();
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return;
+        }
+
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            if (disliked)
+            {
+                cmd.CommandText = """
+                    INSERT INTO disliked_tracks (user_id, item_id, updated_at)
+                    VALUES ($uid, $item_id, $updated_at)
+                    ON CONFLICT(user_id, item_id) DO UPDATE SET updated_at = excluded.updated_at;
+                    """;
+                cmd.Parameters.AddWithValue("$updated_at", NowMs());
+            }
+            else
+            {
+                cmd.CommandText = "DELETE FROM disliked_tracks WHERE user_id = $uid AND item_id = $item_id;";
+            }
+
+            cmd.Parameters.AddWithValue("$uid", uid);
+            cmd.Parameters.AddWithValue("$item_id", normalized);
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     public async Task<List<MediaRequestDto>> GetAllMediaRequestsAsync()
