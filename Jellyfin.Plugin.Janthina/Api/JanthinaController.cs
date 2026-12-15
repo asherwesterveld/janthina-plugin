@@ -414,28 +414,36 @@ public class JanthinaController : ControllerBase
         static List<Guid> ExtractPreviewIds(IEnumerable<Audio> tracks, int max = 4)
         {
             var ids = new List<Guid>(max);
-            var seen = new HashSet<Guid>();
+            var seenIds = new HashSet<Guid>();
+            var seenAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var a in tracks)
             {
                 var artId = a.AlbumEntity?.Id ?? (a.ParentId != Guid.Empty ? a.ParentId : a.Id);
-                if (seen.Add(artId))
+                var albumKey = (a.Album ?? string.Empty).Trim();
+                if (!seenIds.Add(artId))
                 {
-                    ids.Add(artId);
-                    if (ids.Count >= max)
-                    {
-                        break;
-                    }
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(albumKey) && !seenAlbums.Add(albumKey))
+                {
+                    continue;
+                }
+
+                ids.Add(artId);
+                if (ids.Count >= max)
+                {
+                    break;
                 }
             }
 
             return ids;
         }
 
-        var supermixPreviews = ExtractPreviewIds(InterleaveTracks(favTracks, topTracks, recentAdded));
-        var onRepeatPreviews = ExtractPreviewIds(topTracks);
-        var explorePreviews = ExtractPreviewIds(recentAdded.Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) == 0).Concat(recentAdded));
-        var forgottenPreviews = ExtractPreviewIds(favTracks.Concat(topTracks));
-        var recentPreviews = ExtractPreviewIds(recentAdded);
+        var supermixPreviews = ExtractPreviewIds(InterleaveTracks(favTracks, topTracks, recentAdded).Concat(recentAdded).Concat(topTracks));
+        var onRepeatPreviews = ExtractPreviewIds(topTracks.Concat(recentAdded));
+        var explorePreviews = ExtractPreviewIds(recentAdded.Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) == 0).Concat(recentAdded).Concat(topTracks));
+        var forgottenPreviews = ExtractPreviewIds(favTracks.Concat(topTracks).Concat(recentAdded));
+        var recentPreviews = ExtractPreviewIds(recentAdded.Concat(topTracks));
 
         cards[0].PreviewArtworkIds = supermixPreviews;
         cards[1].PreviewArtworkIds = onRepeatPreviews;
@@ -480,8 +488,23 @@ public class JanthinaController : ControllerBase
         foreach (var kv in artistScores.OrderByDescending(x => x.Value.Count).Where(x => x.Value.ArtistId != null).Take(2))
         {
             var artistId = kv.Value.ArtistId!.Value;
-            var previews = ExtractPreviewIds(
-                topTracks.Where(t => ((t.Artists ?? []).FirstOrDefault() ?? (t.AlbumArtists ?? []).FirstOrDefault()) == kv.Key));
+            var seedTracks = topTracks
+                .Where(t => ((t.Artists ?? []).FirstOrDefault() ?? (t.AlbumArtists ?? []).FirstOrDefault()) == kv.Key)
+                .ToList();
+            var previews = ExtractPreviewIds(seedTracks);
+            if (previews.Count < 4)
+            {
+                var more = _libraryManager.GetItemList(new InternalItemsQuery(user)
+                {
+                    IncludeItemTypes = [BaseItemKind.Audio],
+                    Recursive = true,
+                    ArtistIds = [artistId],
+                    OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+                    Limit = 40
+                }).OfType<Audio>();
+                previews = ExtractPreviewIds(seedTracks.Concat(more));
+            }
+
             cards.Add(new MixCardDto
             {
                 Id = $"artist-{artistId:N}",
@@ -497,8 +520,23 @@ public class JanthinaController : ControllerBase
 
         foreach (var kv in genreCounts.OrderByDescending(x => x.Value).Take(2))
         {
-            var previews = ExtractPreviewIds(
-                topTracks.Where(t => t.Genres.Contains(kv.Key, StringComparer.OrdinalIgnoreCase)));
+            var seedTracks = topTracks
+                .Where(t => (t.Genres ?? []).Contains(kv.Key, StringComparer.OrdinalIgnoreCase))
+                .ToList();
+            var previews = ExtractPreviewIds(seedTracks);
+            if (previews.Count < 4)
+            {
+                var more = _libraryManager.GetItemList(new InternalItemsQuery(user)
+                {
+                    IncludeItemTypes = [BaseItemKind.Audio],
+                    Recursive = true,
+                    Genres = [kv.Key],
+                    OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+                    Limit = 40
+                }).OfType<Audio>();
+                previews = ExtractPreviewIds(seedTracks.Concat(more));
+            }
+
             cards.Add(new MixCardDto
             {
                 Id = $"genre-{kv.Key}",
@@ -513,8 +551,23 @@ public class JanthinaController : ControllerBase
 
         foreach (var kv in decadeCounts.OrderByDescending(x => x.Value).Take(2))
         {
-            var previews = ExtractPreviewIds(
-                topTracks.Where(t => t.ProductionYear is >= 1950 and <= 2039 && (t.ProductionYear.Value / 10 * 10) == kv.Key));
+            var seedTracks = topTracks
+                .Where(t => t.ProductionYear is >= 1950 and <= 2039 && (t.ProductionYear.Value / 10 * 10) == kv.Key)
+                .ToList();
+            var previews = ExtractPreviewIds(seedTracks);
+            if (previews.Count < 4)
+            {
+                var more = _libraryManager.GetItemList(new InternalItemsQuery(user)
+                {
+                    IncludeItemTypes = [BaseItemKind.Audio],
+                    Recursive = true,
+                    Years = Enumerable.Range(kv.Key, 10).ToArray(),
+                    OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+                    Limit = 40
+                }).OfType<Audio>();
+                previews = ExtractPreviewIds(seedTracks.Concat(more));
+            }
+
             cards.Add(new MixCardDto
             {
                 Id = $"decade-{kv.Key}",
