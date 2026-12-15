@@ -580,7 +580,98 @@ public class JanthinaController : ControllerBase
             });
         }
 
+        if (DateTime.Now.Month == 12)
+        {
+            var christmasTracks = GetChristmasTracks(user);
+            if (christmasTracks.Count > 0)
+            {
+                cards.Insert(1, new MixCardDto
+                {
+                    Id = "christmas",
+                    Endpoint = "christmas",
+                    Title = "Christmas Mix",
+                    Subtitle = "Holiday favorites & festive tracks",
+                    Category = "seasonal",
+                    AccentHex = "#8B1E2D",
+                    PreviewArtworkIds = ExtractPreviewIds(christmasTracks)
+                });
+            }
+        }
+
         return Ok(cards);
+    }
+
+    private static readonly string[] ChristmasGenreKeywords =
+    [
+        "christmas", "holiday", "xmas", "festive", "seasonal"
+    ];
+
+    private static readonly string[] ChristmasTitleKeywords =
+    [
+        "christmas", "xmas", "jingle bell", "silent night", "santa",
+        "yuletide", "noel", "mistletoe", "feliz navidad", "sleigh",
+        "rudolph", "frosty", "deck the hall", "winter wonderland",
+        "carol of the bells", "o holy night", "white christmas", "last christmas"
+    ];
+
+    private List<Audio> GetChristmasTracks(Jellyfin.Database.Implementations.Entities.User user)
+    {
+        var allAudio = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Audio],
+            Recursive = true,
+            OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+            Limit = 2000
+        }).OfType<Audio>();
+
+        return allAudio.Where(a =>
+        {
+            if ((a.Genres ?? []).Any(g =>
+                    ChristmasGenreKeywords.Any(kw => g.Contains(kw, StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+
+            var title = a.Name ?? string.Empty;
+            var album = a.Album ?? string.Empty;
+            return ChristmasTitleKeywords.Any(kw =>
+                title.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
+                album.Contains(kw, StringComparison.OrdinalIgnoreCase));
+        }).ToList();
+    }
+
+    [HttpGet("mixes/christmas")]
+    public ActionResult<SmartMixResponse> GetChristmasMix([FromQuery] int limit = 50)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var user = _userManager.GetUserById(userId);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var safeLimit = Math.Clamp(limit, 1, 200);
+        var disliked = _store.GetDislikedTrackIdsAsync(userId).GetAwaiter().GetResult();
+        var candidates = GetChristmasTracks(user)
+            .OrderByDescending(a => _userDataManager.GetUserData(user, a)?.IsFavorite == true ? 1 : 0)
+            .ThenByDescending(a => _userDataManager.GetUserData(user, a)?.PlayCount ?? 0);
+
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 4, excludedIds: disliked)
+            .Select(MapMixItem)
+            .ToList();
+
+        return Ok(new SmartMixResponse
+        {
+            Name = "Christmas Mix",
+            MixType = "christmas",
+            Source = "jellyfin",
+            GeneratedAtMs = JanthinaStore.NowMs(),
+            Items = items
+        });
     }
 
     [HttpGet("dislikes")]
