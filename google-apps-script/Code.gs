@@ -23,6 +23,10 @@ const HEADERS = [
   'Updated'
 ];
 
+function setupDropdowns() {
+  getOrCreateSheet_();
+}
+
 function getOrCreateSheet_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getSheetByName(SHEET_NAME);
