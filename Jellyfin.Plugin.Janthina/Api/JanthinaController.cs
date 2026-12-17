@@ -989,7 +989,7 @@ public class JanthinaController : ControllerBase
                     continue;
                 }
 
-                if (_libraryManager.GetItemById(id) is Audio audio && IsUnheardOrStale(audio))
+                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user) && IsUnheardOrStale(audio))
                 {
                     audioMuseCandidates.Add(audio);
                 }
@@ -1039,7 +1039,7 @@ public class JanthinaController : ControllerBase
         }
 
         var artistItem = _libraryManager.GetItemById(artistId);
-        if (artistItem is null)
+        if (artistItem is null || !artistItem.IsVisible(user))
         {
             return NotFound("Artist not found.");
         }
@@ -1067,7 +1067,7 @@ public class JanthinaController : ControllerBase
             var batches = await Task.WhenAll(tasks).ConfigureAwait(false);
             foreach (var id in batches.SelectMany(b => b))
             {
-                if (_libraryManager.GetItemById(id) is Audio audio)
+                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user))
                 {
                     similarTracks.Add(audio);
                 }
@@ -1197,7 +1197,7 @@ public class JanthinaController : ControllerBase
         }
 
         var seed = _libraryManager.GetItemById(seedItemId);
-        if (seed is null)
+        if (seed is null || !seed.IsVisible(user))
         {
             return NotFound("Seed item not found.");
         }
@@ -1223,7 +1223,7 @@ public class JanthinaController : ControllerBase
                     continue;
                 }
 
-                if (_libraryManager.GetItemById(id) is Audio audio)
+                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user))
                 {
                     audioMuseTracks.Add(audio);
                 }
