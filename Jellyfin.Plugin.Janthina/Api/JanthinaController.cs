@@ -215,6 +215,15 @@ public class JanthinaController : ControllerBase
         [FromRoute] string id,
         [FromBody] UpdateMediaRequestDto dto)
     {
+        if (!string.IsNullOrWhiteSpace(dto.Status))
+        {
+            var normalized = dto.Status.Trim().ToLowerInvariant();
+            if (normalized is not ("pending" or "fulfilled" or "rejected"))
+            {
+                return BadRequest("Status must be pending, fulfilled, or rejected.");
+            }
+        }
+
         var updated = await _store.UpdateMediaRequestAsync(Guid.Empty, id, dto, isAdmin: true).ConfigureAwait(false);
         if (updated is null)
         {

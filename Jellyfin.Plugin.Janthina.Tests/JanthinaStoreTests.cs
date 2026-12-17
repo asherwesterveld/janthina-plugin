@@ -246,10 +246,19 @@ public sealed class JanthinaStoreTests : IDisposable
         var updated = await _store.UpdateMediaRequestAsync(
             userA,
             created.Id,
-            new UpdateMediaRequestDto { Title = "Edited Title", Notes = "Deluxe edition" });
+            new UpdateMediaRequestDto { Title = "Edited Title", Notes = "Deluxe edition", Status = "fulfilled" });
         Assert.NotNull(updated);
         Assert.Equal("Edited Title", updated.Title);
         Assert.Equal("Deluxe edition", updated.Notes);
+        Assert.Equal("pending", updated.Status);
+
+        var adminUpdated = await _store.UpdateMediaRequestAsync(
+            Guid.Empty,
+            created.Id,
+            new UpdateMediaRequestDto { Status = "rejected" },
+            isAdmin: true);
+        Assert.NotNull(adminUpdated);
+        Assert.Equal("rejected", adminUpdated.Status);
 
         var applied = await _store.ApplySheetStatusUpdatesAsync(new Dictionary<string, string>
         {

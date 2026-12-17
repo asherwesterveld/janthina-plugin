@@ -715,6 +715,16 @@ public sealed class JanthinaStore : IDisposable
                 return null;
             }
 
+            var nextStatus = existing.Status;
+            if (isAdmin && !string.IsNullOrWhiteSpace(dto.Status))
+            {
+                var candidate = dto.Status.Trim().ToLowerInvariant();
+                if (candidate is "pending" or "fulfilled" or "rejected")
+                {
+                    nextStatus = candidate;
+                }
+            }
+
             var updated = new MediaRequestDto
             {
                 Id = existing.Id,
@@ -726,7 +736,7 @@ public sealed class JanthinaStore : IDisposable
                 SourceUrl = existing.SourceUrl,
                 Notes = dto.Notes ?? existing.Notes,
                 Username = existing.Username,
-                Status = string.IsNullOrWhiteSpace(dto.Status) ? existing.Status : dto.Status.Trim().ToLowerInvariant(),
+                Status = nextStatus,
                 CreatedAt = existing.CreatedAt,
                 UpdatedAt = now
             };
