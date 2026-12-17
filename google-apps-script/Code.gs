@@ -83,7 +83,15 @@ function applyValidations_(sheet) {
 }
 
 function checkSecret_(provided) {
-  return !SECRET || provided === SECRET;
+  return Boolean(SECRET) && provided === SECRET;
+}
+
+function safeCell_(val) {
+  const s = String(val ?? '');
+  if (s.length > 0 && /^[=+\-@\t\r]/.test(s)) {
+    return "'" + s;
+  }
+  return s;
 }
 
 function jsonOut_(obj) {
@@ -116,43 +124,61 @@ function doPost(e) {
     return jsonOut_({ error: 'unauthorized' });
   }
 
-  const sheet = getOrCreateSheet_();
-  const rows = sheet.getDataRange().getValues();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const sheet = getOrCreateSheet_();
+    const rows = sheet.getDataRange().getValues();
 
-  if (body.action === 'delete' && body.id) {
-    for (let i = rows.length - 1; i >= 1; i--) {
-      if (String(rows[i][0]) === String(body.id)) {
-        sheet.deleteRow(i + 1);
+    if (body.action === 'list') {
+      const statuses = {};
+      for (let i = 1; i < rows.length; i++) {
+        const id = String(rows[i][0] || '').trim();
+        const status = String(rows[i][7] || '').trim().toLowerCase();
+        if (id && status) {
+          statuses[id] = status;
+        }
+      }
+      return jsonOut_({ statuses });
+    }
+
+    if (body.action === 'delete' && body.id) {
+      for (let i = rows.length - 1; i >= 1; i--) {
+        if (String(rows[i][0]) === String(body.id)) {
+          sheet.deleteRow(i + 1);
+        }
+      }
+      return jsonOut_({ ok: true });
+    }
+
+    const req = body.request;
+    if (!req || !req.id) {
+      return jsonOut_({ error: 'missing request' });
+    }
+
+    const rowValues = [
+      safeCell_(req.id),
+      safeCell_(req.username || ''),
+      safeCell_(req.title || ''),
+      safeCell_(req.artist || ''),
+      safeCell_(req.album || ''),
+      safeCell_(req.kind || 'music'),
+      safeCell_(req.notes || ''),
+      safeCell_(req.status || 'pending'),
+      req.createdAt ? new Date(req.createdAt).toISOString() : '',
+      req.updatedAt ? new Date(req.updatedAt).toISOString() : ''
+    ];
+
+    for (let i = 1; i < rows.length; i++) {
+      if (String(rows[i][0]) === String(req.id)) {
+        sheet.getRange(i + 1, 1, 1, rowValues.length).setValues([rowValues]);
+        return jsonOut_({ ok: true, updated: true });
       }
     }
-    return jsonOut_({ ok: true });
+
+    sheet.appendRow(rowValues);
+    return jsonOut_({ ok: true, created: true });
+  } finally {
+    lock.releaseLock();
   }
-
-  const req = body.request;
-  if (!req || !req.id) {
-    return jsonOut_({ error: 'missing request' });
-  }
-
-  const rowValues = [
-    req.id,
-    req.username || '',
-    req.title || '',
-    req.artist || '',
-    req.album || '',
-    req.kind || 'music',
-    req.notes || '',
-    req.status || 'pending',
-    req.createdAt ? new Date(req.createdAt).toISOString() : '',
-    req.updatedAt ? new Date(req.updatedAt).toISOString() : ''
-  ];
-
-  for (let i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === String(req.id)) {
-      sheet.getRange(i + 1, 1, 1, rowValues.length).setValues([rowValues]);
-      return jsonOut_({ ok: true, updated: true });
-    }
-  }
-
-  sheet.appendRow(rowValues);
-  return jsonOut_({ ok: true, created: true });
 }

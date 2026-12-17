@@ -272,5 +272,9 @@ public sealed class JanthinaStoreTests : IDisposable
         var parsed = GoogleSheetsSyncClient.ParseStatusMap("{\"statuses\":{\"abc\":\"fulfilled\",\"def\":\"pending\"}}");
         Assert.Equal("fulfilled", parsed["abc"]);
         Assert.Equal("pending", parsed["def"]);
+
+        using var sheetsClient = new GoogleSheetsSyncClient(Microsoft.Extensions.Logging.Abstractions.NullLogger<GoogleSheetsSyncClient>.Instance);
+        var noSecretRes = await sheetsClient.PullStatusesAsync("https://script.google.com/macros/s/test/exec", "");
+        Assert.Empty(noSecretRes);
     }
 }

@@ -33,14 +33,14 @@ public sealed class GoogleSheetsSyncClient : IDisposable
         MediaRequestDto item,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(webhookUrl))
+        if (string.IsNullOrWhiteSpace(webhookUrl) || string.IsNullOrWhiteSpace(secret))
         {
             return;
         }
 
         var payload = JsonSerializer.Serialize(new
         {
-            secret = secret ?? string.Empty,
+            secret,
             action = "upsert",
             request = item
         }, JsonOpts);
@@ -54,14 +54,14 @@ public sealed class GoogleSheetsSyncClient : IDisposable
         string id,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(webhookUrl))
+        if (string.IsNullOrWhiteSpace(webhookUrl) || string.IsNullOrWhiteSpace(secret))
         {
             return;
         }
 
         var payload = JsonSerializer.Serialize(new
         {
-            secret = secret ?? string.Empty,
+            secret,
             action = "delete",
             id
         }, JsonOpts);
@@ -74,18 +74,21 @@ public sealed class GoogleSheetsSyncClient : IDisposable
         string? secret,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(webhookUrl))
+        if (string.IsNullOrWhiteSpace(webhookUrl) || string.IsNullOrWhiteSpace(secret))
         {
             return new Dictionary<string, string>();
         }
 
-        var trimmed = webhookUrl.Trim();
-        var sep = trimmed.Contains('?') ? '&' : '?';
-        var url = $"{trimmed}{sep}action=list&secret={Uri.EscapeDataString(secret ?? string.Empty)}";
+        var payload = JsonSerializer.Serialize(new
+        {
+            secret,
+            action = "list"
+        }, JsonOpts);
 
         try
         {
-            using var res = await _http.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var res = await _http.PostAsync(webhookUrl.Trim(), content, cancellationToken).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode)
             {
                 _logger.LogWarning("Google Sheets list returned HTTP {StatusCode}", (int)res.StatusCode);
