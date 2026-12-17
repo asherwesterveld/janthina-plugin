@@ -101,18 +101,40 @@
         var container = document.querySelector('#RequestsList');
         var url = ApiClient.getUrl('Janthina/admin/requests', syncSheet ? { sync: true } : {});
         ApiClient.fetch({ url: url, type: 'GET', dataType: 'json' }).then(function (items) {
+          container.replaceChildren();
           if (!items || !items.length) {
-            container.innerHTML = '<p style="opacity:0.7;">No media requests yet.</p>';
+            var emptyP = document.createElement('p');
+            emptyP.style.opacity = '0.7';
+            emptyP.textContent = 'No media requests yet.';
+            container.appendChild(emptyP);
             return;
           }
-          var html = '<table class="tblConnections" style="width:100%; border-collapse:collapse;"><thead><tr>' +
-            '<th style="text-align:left;padding:6px;">Title</th>' +
-            '<th style="text-align:left;padding:6px;">Artist</th>' +
-            '<th style="text-align:left;padding:6px;">User</th>' +
-            '<th style="text-align:left;padding:6px;">Notes</th>' +
-            '<th style="text-align:left;padding:6px;">Status</th>' +
-            '<th style="text-align:right;padding:6px;">Actions</th>' +
-            '</tr></thead><tbody>';
+
+          var table = document.createElement('table');
+          table.className = 'tblConnections';
+          table.style.width = '100%';
+          table.style.borderCollapse = 'collapse';
+
+          var thead = document.createElement('thead');
+          var headRow = document.createElement('tr');
+          [
+            ['Title', 'left'],
+            ['Artist', 'left'],
+            ['User', 'left'],
+            ['Notes', 'left'],
+            ['Status', 'left'],
+            ['Actions', 'right']
+          ].forEach(function (col) {
+            var th = document.createElement('th');
+            th.style.textAlign = col[1];
+            th.style.padding = '6px';
+            th.textContent = col[0];
+            headRow.appendChild(th);
+          });
+          thead.appendChild(headRow);
+          table.appendChild(thead);
+
+          var tbody = document.createElement('tbody');
           items.forEach(function (r) {
             var title = r.Title || r.title || '';
             var artist = r.Artist || r.artist || '';
@@ -122,21 +144,63 @@
             var id = r.Id || r.id || '';
             var nextStatus = status === 'fulfilled' ? 'pending' : 'fulfilled';
             var btnLabel = status === 'fulfilled' ? 'Reopen' : 'Mark Fulfilled';
-            html += '<tr style="border-top:1px solid rgba(255,255,255,0.1);">' +
-              '<td style="padding:6px;">' + title + '</td>' +
-              '<td style="padding:6px;">' + artist + '</td>' +
-              '<td style="padding:6px;">' + user + '</td>' +
-              '<td style="padding:6px;">' + notes + '</td>' +
-              '<td style="padding:6px;"><strong>' + status + '</strong></td>' +
-              '<td style="padding:6px;text-align:right;white-space:nowrap;">' +
-              '<button type="button" class="emby-button raised" style="margin-right:6px;" onclick="toggleReqStatus(\'' + id + '\',\'' + nextStatus + '\')">' + btnLabel + '</button>' +
-              '<button type="button" class="emby-button raised" onclick="deleteAdminReq(\'' + id + '\')">Delete</button>' +
-              '</td></tr>';
+
+            var tr = document.createElement('tr');
+            tr.style.borderTop = '1px solid rgba(255,255,255,0.1)';
+
+            [title, artist, user, notes].forEach(function (val) {
+              var td = document.createElement('td');
+              td.style.padding = '6px';
+              td.textContent = String(val);
+              tr.appendChild(td);
+            });
+
+            var statusTd = document.createElement('td');
+            statusTd.style.padding = '6px';
+            var strong = document.createElement('strong');
+            strong.textContent = String(status);
+            statusTd.appendChild(strong);
+            tr.appendChild(statusTd);
+
+            var actionsTd = document.createElement('td');
+            actionsTd.style.padding = '6px';
+            actionsTd.style.textAlign = 'right';
+            actionsTd.style.whiteSpace = 'nowrap';
+
+            var toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'emby-button raised';
+            toggleBtn.style.marginRight = '6px';
+            toggleBtn.dataset.id = String(id);
+            toggleBtn.dataset.nextStatus = nextStatus;
+            toggleBtn.textContent = btnLabel;
+            toggleBtn.addEventListener('click', function () {
+              toggleReqStatus(this.dataset.id, this.dataset.nextStatus);
+            });
+
+            var delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'emby-button raised';
+            delBtn.dataset.id = String(id);
+            delBtn.textContent = 'Delete';
+            delBtn.addEventListener('click', function () {
+              deleteAdminReq(this.dataset.id);
+            });
+
+            actionsTd.appendChild(toggleBtn);
+            actionsTd.appendChild(delBtn);
+            tr.appendChild(actionsTd);
+            tbody.appendChild(tr);
           });
-          html += '</tbody></table>';
-          container.innerHTML = html;
+
+          table.appendChild(tbody);
+          container.appendChild(table);
         }).catch(function () {
-          container.innerHTML = '<p style="opacity:0.7;">Could not load requests.</p>';
+          container.replaceChildren();
+          var errP = document.createElement('p');
+          errP.style.opacity = '0.7';
+          errP.textContent = 'Could not load requests.';
+          container.appendChild(errP);
         });
       }
 
