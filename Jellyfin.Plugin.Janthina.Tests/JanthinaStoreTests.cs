@@ -87,7 +87,7 @@ public sealed class JanthinaStoreTests : IDisposable
         });
 
         // Newer update MUST overwrite.
-        await _store.MergePodcastSyncAsync(userA, new PodcastSyncRequest
+        var merge2 = await _store.MergePodcastSyncAsync(userA, new PodcastSyncRequest
         {
             SinceMs = 0,
             Subscriptions =
@@ -119,10 +119,28 @@ public sealed class JanthinaStoreTests : IDisposable
         Assert.Empty(resB.Subscriptions);
         Assert.Empty(resB.EpisodeStates);
 
-        // Incremental sync returns only rows newer than sinceMs.
-        var deltaA = await _store.GetPodcastSyncAsync(userA, 1500);
+        // Incremental sync using server_seq cursor returns only rows changed after cursor.
+        var deltaA = await _store.GetPodcastSyncAsync(userA, merge2.ServerTimeMs - 1);
         Assert.Single(deltaA.Subscriptions);
         Assert.Empty(deltaA.EpisodeStates);
+
+        // Skewed client clock in the far future is clamped to ~now + 5 min.
+        var farFuture = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 365L * 24 * 60 * 60 * 1000;
+        var skewed = await _store.MergePodcastSyncAsync(userA, new PodcastSyncRequest
+        {
+            SinceMs = merge2.ServerTimeMs,
+            Subscriptions =
+            [
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/skewed.xml",
+                    Title = "Skewed",
+                    UpdatedAt = farFuture
+                }
+            ]
+        });
+        Assert.Single(skewed.Subscriptions);
+        Assert.True(skewed.Subscriptions[0].UpdatedAt < farFuture);
     }
 
     [Fact]

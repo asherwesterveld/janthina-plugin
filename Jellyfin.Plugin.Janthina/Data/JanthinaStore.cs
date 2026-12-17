@@ -99,6 +99,11 @@ public sealed class JanthinaStore : IDisposable
                 PRIMARY KEY (user_id, item_id)
             );
 
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                key TEXT PRIMARY KEY,
+                val INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE INDEX IF NOT EXISTS idx_podcast_subs_user_updated
                 ON podcast_subscriptions (user_id, updated_at);
             CREATE INDEX IF NOT EXISTS idx_episode_states_user_updated
@@ -111,6 +116,8 @@ public sealed class JanthinaStore : IDisposable
         EnsureColumnExists(conn, "media_requests", "notes", "TEXT");
         EnsureColumnExists(conn, "media_requests", "username", "TEXT");
         EnsureColumnExists(conn, "media_requests", "updated_at", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumnExists(conn, "podcast_subscriptions", "server_seq", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumnExists(conn, "episode_states", "server_seq", "INTEGER NOT NULL DEFAULT 0");
     }
 
     private static void EnsureColumnExists(
@@ -144,18 +151,41 @@ public sealed class JanthinaStore : IDisposable
 
     public static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+    private static async Task<long> ReadCurrentPodcastSeqAsync(SqliteConnection conn, SqliteTransaction? tx = null)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT val FROM sync_meta WHERE key = 'podcast_seq';";
+        var res = await cmd.ExecuteScalarAsync().ConfigureAwait(false);
+        return res is long v ? v : (res is int i ? i : 0L);
+    }
+
+    private static async Task<long> NextPodcastSeqAsync(SqliteConnection conn, SqliteTransaction tx)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO sync_meta (key, val) VALUES ('podcast_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET val = sync_meta.val + 1
+            RETURNING val;
+            """;
+        var res = await cmd.ExecuteScalarAsync().ConfigureAwait(false);
+        return Convert.ToInt64(res, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     public async Task<PodcastSyncResponse> GetPodcastSyncAsync(Guid userId, long sinceMs)
     {
         var uid = userId.ToString("D");
         await using var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync().ConfigureAwait(false);
 
+        var currentSeq = await ReadCurrentPodcastSeqAsync(conn).ConfigureAwait(false);
         var subs = await ReadSubscriptionsSinceAsync(conn, uid, sinceMs).ConfigureAwait(false);
         var states = await ReadEpisodeStatesSinceAsync(conn, uid, sinceMs).ConfigureAwait(false);
 
         return new PodcastSyncResponse
         {
-            ServerTimeMs = NowMs(),
+            ServerTimeMs = currentSeq,
             Subscriptions = subs,
             EpisodeStates = states
         };
@@ -164,6 +194,8 @@ public sealed class JanthinaStore : IDisposable
     public async Task<PodcastSyncResponse> MergePodcastSyncAsync(Guid userId, PodcastSyncRequest request)
     {
         var uid = userId.ToString("D");
+        var now = NowMs();
+        var maxClientTs = now + 5L * 60L * 1000L;
         await _writeLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -178,15 +210,18 @@ public sealed class JanthinaStore : IDisposable
                     continue;
                 }
 
+                var seq = await NextPodcastSeqAsync(conn, tx).ConfigureAwait(false);
+                var clampedUpdatedAt = sub.UpdatedAt > 0 ? Math.Min(sub.UpdatedAt, maxClientTs) : now;
+
                 await using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = """
                     INSERT INTO podcast_subscriptions (
                         user_id, feed_url, title, author, artwork_url, description,
-                        auto_download, auto_add_to_inbox, default_speed, is_deleted, updated_at
+                        auto_download, auto_add_to_inbox, default_speed, is_deleted, updated_at, server_seq
                     ) VALUES (
                         $uid, $feed_url, $title, $author, $artwork_url, $description,
-                        $auto_download, $auto_add_to_inbox, $default_speed, $is_deleted, $updated_at
+                        $auto_download, $auto_add_to_inbox, $default_speed, $is_deleted, $updated_at, $server_seq
                     )
                     ON CONFLICT(user_id, feed_url) DO UPDATE SET
                         title = excluded.title,
@@ -197,7 +232,8 @@ public sealed class JanthinaStore : IDisposable
                         auto_add_to_inbox = excluded.auto_add_to_inbox,
                         default_speed = excluded.default_speed,
                         is_deleted = excluded.is_deleted,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        server_seq = excluded.server_seq
                     WHERE excluded.updated_at >= podcast_subscriptions.updated_at;
                     """;
                 cmd.Parameters.AddWithValue("$uid", uid);
@@ -210,7 +246,8 @@ public sealed class JanthinaStore : IDisposable
                 cmd.Parameters.AddWithValue("$auto_add_to_inbox", sub.AutoAddToInbox ? 1 : 0);
                 cmd.Parameters.AddWithValue("$default_speed", sub.DefaultSpeed);
                 cmd.Parameters.AddWithValue("$is_deleted", sub.IsDeleted ? 1 : 0);
-                cmd.Parameters.AddWithValue("$updated_at", sub.UpdatedAt > 0 ? sub.UpdatedAt : NowMs());
+                cmd.Parameters.AddWithValue("$updated_at", clampedUpdatedAt);
+                cmd.Parameters.AddWithValue("$server_seq", seq);
                 await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
             }
 
@@ -221,19 +258,23 @@ public sealed class JanthinaStore : IDisposable
                     continue;
                 }
 
+                var seq = await NextPodcastSeqAsync(conn, tx).ConfigureAwait(false);
+                var clampedUpdatedAt = st.UpdatedAt > 0 ? Math.Min(st.UpdatedAt, maxClientTs) : now;
+
                 await using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = """
                     INSERT INTO episode_states (
-                        user_id, episode_id, played, inbox_state, position_ms, updated_at
+                        user_id, episode_id, played, inbox_state, position_ms, updated_at, server_seq
                     ) VALUES (
-                        $uid, $episode_id, $played, $inbox_state, $position_ms, $updated_at
+                        $uid, $episode_id, $played, $inbox_state, $position_ms, $updated_at, $server_seq
                     )
                     ON CONFLICT(user_id, episode_id) DO UPDATE SET
                         played = excluded.played,
                         inbox_state = excluded.inbox_state,
                         position_ms = excluded.position_ms,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        server_seq = excluded.server_seq
                     WHERE excluded.updated_at >= episode_states.updated_at;
                     """;
                 cmd.Parameters.AddWithValue("$uid", uid);
@@ -241,10 +282,12 @@ public sealed class JanthinaStore : IDisposable
                 cmd.Parameters.AddWithValue("$played", st.Played ? 1 : 0);
                 cmd.Parameters.AddWithValue("$inbox_state", st.InboxState);
                 cmd.Parameters.AddWithValue("$position_ms", Math.Max(0, st.PositionMs));
-                cmd.Parameters.AddWithValue("$updated_at", st.UpdatedAt > 0 ? st.UpdatedAt : NowMs());
+                cmd.Parameters.AddWithValue("$updated_at", clampedUpdatedAt);
+                cmd.Parameters.AddWithValue("$server_seq", seq);
                 await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
             }
 
+            var currentSeq = await ReadCurrentPodcastSeqAsync(conn, tx).ConfigureAwait(false);
             await tx.CommitAsync().ConfigureAwait(false);
 
             var subs = await ReadSubscriptionsSinceAsync(conn, uid, request.SinceMs).ConfigureAwait(false);
@@ -252,7 +295,7 @@ public sealed class JanthinaStore : IDisposable
 
             return new PodcastSyncResponse
             {
-                ServerTimeMs = NowMs(),
+                ServerTimeMs = currentSeq,
                 Subscriptions = subs,
                 EpisodeStates = states
             };
@@ -266,7 +309,7 @@ public sealed class JanthinaStore : IDisposable
     private static async Task<List<PodcastSubscriptionDto>> ReadSubscriptionsSinceAsync(
         SqliteConnection conn,
         string uid,
-        long sinceMs)
+        long sinceSeq)
     {
         var results = new List<PodcastSubscriptionDto>();
         await using var cmd = conn.CreateCommand();
@@ -274,11 +317,11 @@ public sealed class JanthinaStore : IDisposable
             SELECT feed_url, title, author, artwork_url, description,
                    auto_download, auto_add_to_inbox, default_speed, is_deleted, updated_at
             FROM podcast_subscriptions
-            WHERE user_id = $uid AND updated_at > $since
-            ORDER BY updated_at ASC;
+            WHERE user_id = $uid AND server_seq > $since
+            ORDER BY server_seq ASC;
             """;
         cmd.Parameters.AddWithValue("$uid", uid);
-        cmd.Parameters.AddWithValue("$since", sinceMs);
+        cmd.Parameters.AddWithValue("$since", sinceSeq);
 
         await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
         while (await reader.ReadAsync().ConfigureAwait(false))
@@ -304,18 +347,18 @@ public sealed class JanthinaStore : IDisposable
     private static async Task<List<EpisodeStateDto>> ReadEpisodeStatesSinceAsync(
         SqliteConnection conn,
         string uid,
-        long sinceMs)
+        long sinceSeq)
     {
         var results = new List<EpisodeStateDto>();
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT episode_id, played, inbox_state, position_ms, updated_at
             FROM episode_states
-            WHERE user_id = $uid AND updated_at > $since
-            ORDER BY updated_at ASC;
+            WHERE user_id = $uid AND server_seq > $since
+            ORDER BY server_seq ASC;
             """;
         cmd.Parameters.AddWithValue("$uid", uid);
-        cmd.Parameters.AddWithValue("$since", sinceMs);
+        cmd.Parameters.AddWithValue("$since", sinceSeq);
 
         await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
         while (await reader.ReadAsync().ConfigureAwait(false))
