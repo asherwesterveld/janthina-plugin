@@ -363,7 +363,7 @@ public class JanthinaController : ControllerBase
             {
                 Id = "supermix",
                 Endpoint = "supermix",
-                Title = "My Supermix",
+                Title = "My Mix",
                 Subtitle = "Favorites, top plays & discovery",
                 Category = "core",
                 AccentHex = "#5B4B8A"
@@ -774,7 +774,7 @@ public class JanthinaController : ControllerBase
 
         return Ok(new SmartMixResponse
         {
-            Name = "My Supermix",
+            Name = "My Mix",
             MixType = "supermix",
             Source = "jellyfin",
             GeneratedAtMs = JanthinaStore.NowMs(),
