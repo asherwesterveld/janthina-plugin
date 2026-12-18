@@ -559,17 +559,17 @@ public sealed class JanthinaStore : IDisposable
         return (await GetFollowedArtistsAsync(userId).ConfigureAwait(false)) ?? dto;
     }
 
-    public async Task<HashSet<string>> GetDislikedTrackIdsAsync(Guid userId)
+    public async Task<HashSet<string>> GetDislikedTrackIdsAsync(Guid userId, CancellationToken ct = default)
     {
         var uid = userId.ToString("N");
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync().ConfigureAwait(false);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT item_id FROM disliked_tracks WHERE user_id = $uid;";
         cmd.Parameters.AddWithValue("$uid", uid);
 
-        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync().ConfigureAwait(false))
         {
             var id = reader.GetString(0);
