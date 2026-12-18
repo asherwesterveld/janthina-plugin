@@ -13,6 +13,8 @@ public sealed class CapabilitiesResponse
 {
     public string PluginName { get; set; } = "Janthina";
     public string Version { get; set; } = "0.1.0";
+    [System.Text.Json.Serialization.JsonPropertyName("apiVersion")]
+    public int ApiVersion { get; set; } = 1;
     public long ServerTimeMs { get; set; }
     public FeatureFlags Features { get; set; } = new();
 }

@@ -61,6 +61,7 @@ public class JanthinaController : ControllerBase
         {
             PluginName = "Janthina",
             Version = Plugin.Instance?.Version.ToString(3) ?? "0.1.1",
+            ApiVersion = 1,
             ServerTimeMs = JanthinaStore.NowMs(),
             Features = new FeatureFlags
             {
