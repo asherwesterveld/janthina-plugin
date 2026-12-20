@@ -8,6 +8,8 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Jellyfin.Plugin.Janthina.Tests")]
+
 namespace Jellyfin.Plugin.Janthina.Services;
 
 /// <summary>
@@ -41,7 +43,8 @@ public sealed class RecommendationEngine
         double ClapSim = 0.0,
         double Affinity = 0.0,
         double Recency = 0.0,
-        double Context = 0.0);
+        double Context = 0.0,
+        Guid[]? ArtistIds = null);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -76,6 +79,15 @@ public sealed class RecommendationEngine
         _userManager = userManager;
         _userDataManager = userDataManager;
         _audioMuse = audioMuse;
+        _loadLibrary = LoadLibraryAsync;
+    }
+
+    private readonly Func<Guid, PluginConfiguration, CancellationToken, Task<List<TrackCandidate>>> _loadLibrary;
+
+    internal RecommendationEngine(JanthinaStore store, Func<List<TrackCandidate>> load)
+        : this(store, null!, null!, null!, null!)
+    {
+        _loadLibrary = (_, _, _) => Task.FromResult(load());
     }
 
     // =========================================================================
@@ -373,25 +385,13 @@ public sealed class RecommendationEngine
         var cacheKey = $"speeddial:{userId:N}:{normMood ?? "all"}:{kidsQuota}:{(xmasActive ? 1 : 0)}";
 
         var allCandidates = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
-        var excluded = await _store.GetExcludedIdsAsync(userId).ConfigureAwait(false);
-        var disliked = await _store.GetDislikedTrackIdsAsync(userId).ConfigureAwait(false);
+
         var impressions = await _store.GetRecentImpressionsAsync(userId, JanthinaStore.NowMs() - 24L * 3600 * 1000).ConfigureAwait(false);
 
         var dropped = new List<DebugDroppedCandidateDto>();
         var activePool = new List<TrackCandidate>();
         foreach (var c in allCandidates)
         {
-            if (disliked.Contains(c.Id.ToString("N")) || disliked.Contains(c.Id.ToString("D")))
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Disliked by user" });
-                continue;
-            }
-
-            if (excluded.Contains(c.Id.ToString("N")) || excluded.Contains(c.Id.ToString("D")))
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Excluded by user" });
-                continue;
-            }
 
             if (c.Tags.Contains("christmas") && !xmasActive && normMood != "christmas")
             {
@@ -419,7 +419,7 @@ public sealed class RecommendationEngine
         // 1. Add seasonal mixes when active
         if (xmasActive && (normMood is null || normMood == "christmas"))
         {
-            var xmasMix = await BuildMixSummaryTileAsync(userId, "christmas", activePool, "HOLIDAY", "adult", cfg, ct).ConfigureAwait(false);
+            var xmasMix = await BuildMixSummaryTileAsync(userId, "christmas", allCandidates, "HOLIDAY", "adult", cfg, ct, xmasActive, debug).ConfigureAwait(false);
             if (xmasMix is not null)
             {
                 tiles.Add(xmasMix);
@@ -433,9 +433,9 @@ public sealed class RecommendationEngine
             var kidsCandidates = activePool.Where(c => c.Tags.Contains("kids"))
                 .OrderByDescending(c => c.Affinity * 0.6 + c.Recency * 0.4)
                 .ToList();
-            if (kidsCandidates.Count >= 10)
+            var kidsTile = await BuildMixSummaryTileAsync(userId, "kids-favorites", allCandidates, "KIDS", "kids", cfg, ct, xmasActive, debug).ConfigureAwait(false);
+            if (kidsTile is not null)
             {
-                var kidsTile = MakeMixTile("kids-favorites", "Kids Favorites", "KIDS", "kids", kidsCandidates.Take(25).ToList());
                 tiles.Add(kidsTile);
                 usedMixTrackSets.Add(new HashSet<string>(kidsTile.TrackIds));
             }
@@ -454,8 +454,9 @@ public sealed class RecommendationEngine
         {
             "kids" => new[] { "kids-favorites", "kids-dance", "kids-bedtime" },
             "christmas" => new[] { "christmas", "kids-christmas" },
-            not null when MoodQueries.ContainsKey(normMood) => [normMood, "supermix", "discover"],
-            _ => ["supermix", "discover", "forgotten-favorites", "recently-added", "deep-cuts", "chill", "energize"]
+            not null when MoodQueries.ContainsKey(normMood) => [normMood],
+            null => ["supermix", "discover", "forgotten-favorites", "recently-added", "deep-cuts", "chill", "energize"],
+            _ => []
         };
 
         foreach (var mixId in mixIdsToTry)
@@ -465,7 +466,7 @@ public sealed class RecommendationEngine
                 : mixId.Contains("christmas", StringComparison.Ordinal) ? "HOLIDAY"
                 : "MIX";
             var lane = mixId.StartsWith("kids-", StringComparison.Ordinal) ? "kids" : "adult";
-            var tile = await BuildMixSummaryTileAsync(userId, mixId, activePool, badge, lane, cfg, ct).ConfigureAwait(false);
+            var tile = await BuildMixSummaryTileAsync(userId, mixId, allCandidates, badge, lane, cfg, ct, xmasActive, debug).ConfigureAwait(false);
             if (tile is null) continue;
 
             var trackSet = new HashSet<string>(tile.TrackIds);
@@ -482,6 +483,7 @@ public sealed class RecommendationEngine
 
         // 4. Direct adult anchors (max 1 tile per primaryArtistId)
         var anchorPool = activePool
+            .Where(c => normMood is null or "kids" or "christmas" || tiles.Any(t => t.TrackIds.Contains(c.Id.ToString("N"))))
             .Where(c => normMood == "kids" ? c.Tags.Contains("kids") : !c.Tags.Contains("kids"))
             .Select(c => (Track: c, Score: (0.40 * c.Affinity) + (0.25 * c.Recency) + (0.20 * c.Context) - (0.15 * FatiguePenalty(c.Id.ToString("N")))))
             .OrderByDescending(x => x.Score)
@@ -520,7 +522,7 @@ public sealed class RecommendationEngine
                 : null
         };
 
-        await _store.SetCacheAsync(cacheKey, JsonSerializer.Serialize(response, JsonOptions)).ConfigureAwait(false);
+        if (!debug) await _store.SetCacheAsync(cacheKey, JsonSerializer.Serialize(response, JsonOptions)).ConfigureAwait(false);
         return response;
     }
 
@@ -547,7 +549,7 @@ public sealed class RecommendationEngine
             var cards = new List<MixCardDto>();
             foreach (var (mixId, badge, lane) in defs)
             {
-                var tile = await BuildMixSummaryTileAsync(userId, mixId, pool, badge, lane, cfg, ct).ConfigureAwait(false);
+                var tile = await BuildMixSummaryTileAsync(userId, mixId, pool, badge, lane, cfg, ct, xmasActive).ConfigureAwait(false);
                 if (tile is null) continue;
                 cards.Add(new MixCardDto
                 {
@@ -616,37 +618,28 @@ public sealed class RecommendationEngine
         string mixId,
         bool refresh,
         bool debug,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? christmasWindow = null)
+    {
+        var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var pool = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
+        var (sm, sd, em, ed) = ParseSeasonalWindow(christmasWindow, cfg.DefaultChristmasStartMonth,
+            cfg.DefaultChristmasStartDay, cfg.DefaultChristmasEndMonth, cfg.DefaultChristmasEndDay);
+        var active = IsInSeasonalWindow(DateTime.UtcNow, sm, sd, em, ed);
+        return await SelectMixAsync(userId, mixId.Trim().ToLowerInvariant(), pool, cfg, refresh, debug, ct, active).ConfigureAwait(false);
+    }
+
+    // A card and playback share one selection. Keep its explanation separate from the public response.
+    private sealed record MixSnapshot(RecommendationMixResponse Mix, MixDebugReportDto Report, bool ChristmasActive);
+
+    private async Task<RecommendationMixResponse?> SelectMixAsync(
+        Guid userId, string key, List<TrackCandidate> allCandidates, PluginConfiguration cfg,
+        bool refresh, bool debug, CancellationToken ct, bool xmasActive)
     {
         var sw = Stopwatch.StartNew();
-        var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-        var key = mixId.Trim().ToLowerInvariant();
         var cacheKey = $"mix:{userId:N}:{key}";
-
-        if (!refresh && !debug)
-        {
-            var cached = await _store.GetCacheAsync(cacheKey).ConfigureAwait(false);
-            if (cached.HasValue && (JanthinaStore.NowMs() - cached.Value.UpdatedAt) < 15 * 60 * 1000)
-            {
-                var parsed = JsonSerializer.Deserialize<RecommendationMixResponse>(cached.Value.PayloadJson, JsonOptions);
-                if (parsed is not null)
-                {
-                    parsed.FromCache = true;
-                    return parsed;
-                }
-            }
-        }
-
-        var allCandidates = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
-        var excluded = await _store.GetExcludedIdsAsync(userId).ConfigureAwait(false);
-        var disliked = await _store.GetDislikedTrackIdsAsync(userId).ConfigureAwait(false);
         var now = DateTime.UtcNow;
-        var xmasActive = IsInSeasonalWindow(
-            now,
-            cfg.DefaultChristmasStartMonth,
-            cfg.DefaultChristmasStartDay,
-            cfg.DefaultChristmasEndMonth,
-            cfg.DefaultChristmasEndDay);
+
 
         var isKidsMix = key.StartsWith("kids-", StringComparison.Ordinal);
         var isXmasMix = key.Contains("christmas", StringComparison.Ordinal);
@@ -655,7 +648,54 @@ public sealed class RecommendationEngine
             : isKidsMix ? "KIDS"
             : isXmasMix ? "HOLIDAY"
             : "MIX";
-        string? audioMuseQuery = MoodQueries.GetValueOrDefault(key);
+        string? audioMuseQuery = key switch
+        {
+            "kids-dance" => "energetic upbeat kids dance music",
+            "kids-bedtime" => "quiet gentle sleepy lullaby music",
+            _ => MoodQueries.GetValueOrDefault(key)
+        };
+        if (audioMuseQuery is not null && string.IsNullOrWhiteSpace(cfg.AudioMuseBaseUrl)) return null;
+
+        bool Eligible(TrackCandidate c)
+        {
+            if (isKidsMix != c.Tags.Contains("kids")) return false;
+            if (isXmasMix ? !c.Tags.Contains("christmas") : c.Tags.Contains("christmas") && !xmasActive) return false;
+            if (!isKidsMix && !isXmasMix && key != "focus" && c.Tags.Contains("soundtrack")) return false;
+            return key switch
+            {
+                "forgotten-favorites" => (c.IsFavorite || c.Plays >= 8) && (c.LastPlayedUtc is null || c.LastPlayedUtc <= now.AddDays(-60)),
+                "recently-added" => c.DateCreated >= now.AddDays(-30) && c.Plays <= 3,
+                "deep-cuts" or "discover" => c.Plays <= 1,
+                "on-repeat" => c.Plays >= 2,
+                "supermix" or "christmas" or "kids-favorites" or "kids-christmas" => true,
+                _ => audioMuseQuery is not null
+            };
+        }
+
+        if (!refresh)
+        {
+            var cached = await _store.GetCacheAsync(cacheKey).ConfigureAwait(false);
+            if (cached.HasValue && JanthinaStore.NowMs() - cached.Value.UpdatedAt < 15 * 60 * 1000)
+            {
+                var snapshot = JsonSerializer.Deserialize<MixSnapshot>(cached.Value.PayloadJson, JsonOptions);
+                if (snapshot?.Mix is { Items.Count: >= 10 } mix && mix.MixId == key
+                    && snapshot.ChristmasActive == xmasActive && snapshot.Report?.FetchedCount == allCandidates.Count)
+                {
+                    var remaining = mix.Items.Select(i => i.Id).ToHashSet();
+                    foreach (var c in allCandidates)
+                    {
+                        if (remaining.Contains(c.Id) && Eligible(c)) remaining.Remove(c.Id);
+                    }
+                    if (remaining.Count == 0)
+                    {
+                        mix.FromCache = true;
+                        mix.Debug = debug ? snapshot.Report : null;
+                        return mix;
+                    }
+                }
+            }
+        }
+
         var clapIds = new Dictionary<Guid, double>();
         var source = "jellyfin";
 
@@ -678,85 +718,42 @@ public sealed class RecommendationEngine
             }
         }
 
-        var dropped = new List<DebugDroppedCandidateDto>();
         var filtered = new List<(TrackCandidate Track, double Score, string Slice)>();
         var fortyEightHoursAgo = now.AddHours(-48);
-        var sixtyDaysAgo = now.AddDays(-60);
-        var thirtyDaysAgo = now.AddDays(-30);
+
 
         foreach (var c in allCandidates)
         {
-            if (disliked.Contains(c.Id.ToString("N")) || disliked.Contains(c.Id.ToString("D")))
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Disliked by user" });
-                continue;
-            }
-
-            if (excluded.Contains(c.Id.ToString("N")) || excluded.Contains(c.Id.ToString("D")))
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Excluded by user" });
-                continue;
-            }
-
-            if (isKidsMix && !c.Tags.Contains("kids"))
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Tag: adult != kids" });
-                continue;
-            }
-
-            if (!isKidsMix && c.Tags.Contains("kids"))
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Tag: kids != adult" });
-                continue;
-            }
-
-            if (isXmasMix && !c.Tags.Contains("christmas")) continue;
-            if (!isXmasMix && c.Tags.Contains("christmas") && !xmasActive)
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Tag: christmas (out of window)" });
-                continue;
-            }
-
-            if (!isKidsMix && !isXmasMix && key != "focus" && c.Tags.Contains("soundtrack"))
-            {
-                if (debug) dropped.Add(new() { ItemId = c.Id.ToString("N"), Title = c.Title, Artist = c.Artist, Reason = "Soft: soundtrack" });
-                continue;
-            }
-
+            if (!Eligible(c) || (audioMuseQuery is not null && !clapIds.ContainsKey(c.Id))) continue;
             var clap = clapIds.GetValueOrDefault(c.Id, 0.0);
             var playedRecently48h = c.LastPlayedUtc.HasValue && c.LastPlayedUtc.Value >= fortyEightHoursAgo ? 1.0 : 0.0;
             double score;
-            string slice = c.Affinity > 0.2 ? "Core 85%" : "Discovery 15%";
+            string slice = c.Affinity > 0.2 ? "Core" : "Discovery";
 
             switch (key)
             {
                 case "forgotten-favorites":
-                    if (!(c.IsFavorite || c.Plays >= 8) || (c.LastPlayedUtc.HasValue && c.LastPlayedUtc.Value > sixtyDaysAgo)) continue;
                     score = c.Affinity;
                     slice = "Rediscovery";
                     break;
                 case "recently-added":
-                    if (c.DateCreated < thirtyDaysAgo || c.Plays > 3) continue;
                     score = 0.7 + (0.3 * c.Recency);
                     slice = "Recent";
                     break;
                 case "deep-cuts":
-                    if (c.Plays > 1) continue;
                     score = 0.5 + (0.5 * c.Context);
                     slice = "Deep Cut";
                     break;
                 case "on-repeat":
-                    if (c.Plays < 2) continue;
                     score = (0.6 * c.Affinity) + (0.4 * c.Recency);
                     slice = "On Repeat";
                     break;
                 case "discover":
-                    if (c.Plays > 1) continue;
                     score = (0.65 * clap) + (0.35 * c.Context);
                     slice = "Discovery";
                     break;
                 default:
-                    if (MoodQueries.ContainsKey(key))
+                    if (audioMuseQuery is not null)
                     {
                         score = (0.45 * clap) + (0.45 * c.Affinity) - (0.10 * playedRecently48h);
                     }
@@ -805,39 +802,36 @@ public sealed class RecommendationEngine
                 ArtistId = t.ArtistId,
                 RunTimeTicks = t.RunTimeTicks
             }).ToList(),
-            Debug = debug
-                ? new MixDebugReportDto
-                {
-                    Recipe = FormatMixName(key),
-                    Lane = lane,
-                    ActiveTags = isKidsMix ? ["kids"] : (isXmasMix ? ["adult", "christmas"] : ["adult"]),
-                    AudioMuseQuery = audioMuseQuery,
-                    GenerationTimeMs = sw.ElapsedMilliseconds,
-                    FetchedCount = allCandidates.Count,
-                    FilteredCount = filtered.Count,
-                    SelectedCount = selected.Count,
-                    IncludedTracks = selected.Select(t =>
-                    {
-                        var r = ranked.FirstOrDefault(x => x.Track.Id == t.Id);
-                        return new DebugTrackScoreDto
-                        {
-                            ItemId = t.Id.ToString("N"),
-                            Title = t.Title,
-                            Artist = t.Artist,
-                            Score = Math.Round(r.Score, 3),
-                            ClapSim = Math.Round(t.ClapSim, 3),
-                            Affinity = Math.Round(t.Affinity, 3),
-                            Recency = Math.Round(t.Recency, 3),
-                            Context = Math.Round(t.Context, 3),
-                            Slice = r.Slice ?? "Core"
-                        };
-                    }).ToList(),
-                    DroppedCandidates = dropped.Take(40).ToList()
-                }
-                : null
         };
-
-        await _store.SetCacheAsync(cacheKey, JsonSerializer.Serialize(response, JsonOptions)).ConfigureAwait(false);
+        var report = new MixDebugReportDto
+        {
+            Recipe = FormatMixName(key),
+            Lane = lane,
+            ActiveTags = isXmasMix ? [lane, "christmas"] : [lane],
+            AudioMuseQuery = audioMuseQuery,
+            GenerationTimeMs = sw.ElapsedMilliseconds,
+            FetchedCount = allCandidates.Count,
+            FilteredCount = filtered.Count,
+            SelectedCount = selected.Count,
+            IncludedTracks = selected.Select(t =>
+            {
+                var r = ranked.FirstOrDefault(x => x.Track.Id == t.Id);
+                return new DebugTrackScoreDto
+                {
+                    ItemId = t.Id.ToString("N"),
+                    Title = t.Title,
+                    Artist = t.Artist,
+                    Score = Math.Round(r.Score, 3),
+                    ClapSim = Math.Round(t.ClapSim, 3),
+                    Affinity = Math.Round(t.Affinity, 3),
+                    Recency = Math.Round(t.Recency, 3),
+                    Context = Math.Round(t.Context, 3),
+                    Slice = r.Slice ?? "Core"
+                };
+            }).ToList()
+        };
+        if (debug) response.Debug = report;
+        else await _store.SetCacheAsync(cacheKey, JsonSerializer.Serialize(new MixSnapshot(response, report, xmasActive), JsonOptions)).ConfigureAwait(false);
         return response;
     }
 
@@ -850,11 +844,11 @@ public sealed class RecommendationEngine
         var sw = Stopwatch.StartNew();
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var allCandidates = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
-        var excluded = await _store.GetExcludedIdsAsync(userId).ConfigureAwait(false);
-        var disliked = await _store.GetDislikedTrackIdsAsync(userId).ConfigureAwait(false);
+
 
         var seed = allCandidates.FirstOrDefault(c => c.Id == request.SeedItemId);
-        var seedTags = seed?.Tags ?? new HashSet<string>(["adult"], StringComparer.OrdinalIgnoreCase);
+        if (seed is null) return new RecommendationMixResponse { MixId = $"radio-{request.SeedItemId:N}", Name = "Radio" };
+        var seedTags = seed.Tags;
         var isKids = seedTags.Contains("kids");
         var isXmas = seedTags.Contains("christmas");
         var earlySkippedSet = request.EarlySkippedIds.ToHashSet();
@@ -876,7 +870,7 @@ public sealed class RecommendationEngine
         foreach (var c in allCandidates)
         {
             if (c.Id == request.SeedItemId) continue;
-            if (disliked.Contains(c.Id.ToString("N")) || excluded.Contains(c.Id.ToString("N"))) continue;
+            if (c.Tags.Contains("soundtrack") && !seedTags.Contains("soundtrack")) continue;
             if (earlySkippedSet.Contains(c.Id)) continue;
             if (isKids && !c.Tags.Contains("kids")) continue;
             if (!isKids && c.Tags.Contains("kids")) continue;
@@ -895,7 +889,7 @@ public sealed class RecommendationEngine
         return new RecommendationMixResponse
         {
             MixId = $"radio-{request.SeedItemId:N}",
-            Name = seed is not null ? $"{seed.Title} Radio" : "Radio",
+            Name = $"{seed.Title} Radio",
             Lane = isKids ? "kids" : "adult",
             Badge = isKids ? "KIDS" : (isXmas ? "HOLIDAY" : "MIX"),
             Source = similarIds.Count > 0 ? "audiomuse+jellyfin" : "jellyfin",
@@ -935,6 +929,20 @@ public sealed class RecommendationEngine
         PluginConfiguration cfg,
         CancellationToken ct)
     {
+        var candidates = await _loadLibrary(userId, cfg, ct).ConfigureAwait(false);
+        var excluded = await _store.GetTypedExclusionsAsync(userId).ConfigureAwait(false);
+        var disliked = await _store.GetDislikedTrackIdsAsync(userId).ConfigureAwait(false);
+        bool HiddenArtist(Guid id) => excluded.Contains(("artist", id.ToString("N")));
+        candidates.RemoveAll(c => disliked.Contains(c.Id.ToString("N")) || disliked.Contains(c.Id.ToString("D"))
+            || excluded.Contains(("song", c.Id.ToString("N")))
+            || (c.AlbumId is Guid album && excluded.Contains(("album", album.ToString("N"))))
+            || (c.ArtistId is Guid artist && HiddenArtist(artist))
+            || c.ArtistIds?.Any(HiddenArtist) == true);
+        return candidates;
+    }
+
+    private async Task<List<TrackCandidate>> LoadLibraryAsync(Guid userId, PluginConfiguration cfg, CancellationToken ct)
+    {
         var user = _userManager.GetUserById(userId);
         if (user is null) return [];
 
@@ -948,6 +956,16 @@ public sealed class RecommendationEngine
         var now = DateTime.UtcNow;
         var isHalloweenBoost = now.Month == 10 || (now.Month == 11 && now.Day == 1);
 
+        var artists = new Dictionary<string, MusicArtist?>(StringComparer.OrdinalIgnoreCase);
+        MusicArtist? ResolveArtist(string name)
+        {
+            if (!artists.TryGetValue(name, out var artist))
+            {
+                artist = _libraryManager.GetArtist(name);
+                artists.Add(name, artist);
+            }
+            return artist;
+        }
         var list = new List<TrackCandidate>(items.Count);
         foreach (var audio in items)
         {
@@ -955,30 +973,39 @@ public sealed class RecommendationEngine
             var plays = ud?.PlayCount ?? 0;
             var isFav = ud?.IsFavorite ?? false;
             var lastPlayed = ud?.LastPlayedDate;
-            var tags = ResolveTags(
-                audio.Tags,
-                audio.Genres,
-                null,
-                null,
-                cfg.KidsGenres,
-                cfg.ChristmasGenres,
-                cfg.HalloweenGenres,
-                cfg.SoundtrackGenres,
-                cfg.KidsLibraryIds,
-                cfg.HolidayLibraryIds);
+            ct.ThrowIfCancellationRequested();
+            var album = audio.AlbumEntity;
+            var names = (audio.Artists ?? []).Concat(audio.AlbumArtists ?? [])
+                .Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var credits = names.Select(ResolveArtist).OfType<MusicArtist>().ToList();
+            var inherited = credits.SelectMany(a => a.Tags ?? []).Concat(album?.Tags ?? [])
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => t.StartsWith("janthina:", StringComparison.OrdinalIgnoreCase) ? t[9..] : t)
+                .ToList();
+            if (cfg.KidsLibraryIds.Length > 0 || cfg.HolidayLibraryIds.Length > 0)
+            {
+                foreach (var library in _libraryManager.GetCollectionFolders(audio))
+                {
+                    if (cfg.KidsLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) inherited.Add("kids");
+                    if (cfg.HolidayLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) inherited.Add("christmas");
+                }
+            }
+            var tags = ResolveTags(audio.Tags, audio.Genres, null, inherited,
+                cfg.KidsGenres, cfg.ChristmasGenres, cfg.HalloweenGenres, cfg.SoundtrackGenres);
             var recency = ComputeRecencyScore(now, lastPlayed);
             var context = ComputeDayOfYearBoost(now, lastPlayed) + (isHalloweenBoost && tags.Contains("halloween") ? 0.15 : 0.0);
             var skipCount = earlySkips.GetValueOrDefault(audio.Id.ToString("N"), 0);
-            var artist = audio.Artists.FirstOrDefault() ?? audio.AlbumArtists.FirstOrDefault() ?? string.Empty;
+            var artist = names.FirstOrDefault() ?? string.Empty;
+            var artistId = names.Count == 0 ? null : ResolveArtist(artist)?.Id;
 
             list.Add(new TrackCandidate(
                 Id: audio.Id,
                 Title: audio.Name ?? string.Empty,
                 Artist: artist,
-                PrimaryArtistId: artist.ToLowerInvariant(),
+                PrimaryArtistId: artistId?.ToString("N") ?? artist.ToLowerInvariant(),
                 Album: audio.Album,
-                AlbumId: audio.AlbumEntity?.Id,
-                ArtistId: null,
+                AlbumId: album?.Id,
+                ArtistId: artistId,
                 RunTimeTicks: audio.RunTimeTicks,
                 DateCreated: audio.DateCreated,
                 Genres: audio.Genres ?? [],
@@ -989,7 +1016,8 @@ public sealed class RecommendationEngine
                 EarlySkips: skipCount,
                 HouseholdOtherUserPlays: 0,
                 Recency: recency,
-                Context: Math.Clamp(context, 0.0, 1.0)));
+                Context: Math.Clamp(context, 0.0, 1.0),
+                ArtistIds: credits.Select(a => a.Id).Distinct().ToArray()));
         }
 
         var normalized = NormalizeAffinityByLane(list);
@@ -1018,17 +1046,15 @@ public sealed class RecommendationEngine
         string badge,
         string lane,
         PluginConfiguration cfg,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool xmasActive,
+        bool debug = false)
     {
-        var subset = pool.Where(c => lane == "kids" ? c.Tags.Contains("kids") : !c.Tags.Contains("kids")).ToList();
-        if (mixId.Contains("christmas", StringComparison.Ordinal))
-        {
-            subset = subset.Where(c => c.Tags.Contains("christmas")).ToList();
-        }
-        if (subset.Count < 10) return null;
-
-        var top = subset.OrderByDescending(c => c.Affinity + c.Recency).Take(25).ToList();
-        return await Task.FromResult(MakeMixTile(mixId, FormatMixName(mixId), badge, lane, top)).ConfigureAwait(false);
+        var mix = await SelectMixAsync(userId, mixId, pool, cfg, false, debug, ct, xmasActive).ConfigureAwait(false);
+        if (mix is null) return null;
+        var ids = mix.Items.Select(t => t.Id).ToHashSet();
+        var byId = pool.Where(t => ids.Contains(t.Id)).ToDictionary(t => t.Id);
+        return MakeMixTile(mixId, mix.Name, badge, lane, mix.Items.Select(t => byId[t.Id]).ToList());
     }
 
     private static SpeedDialTileDto MakeMixTile(

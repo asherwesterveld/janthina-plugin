@@ -1400,6 +1400,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("Recommendations/Mix/{mixId}")]
     public async Task<ActionResult<RecommendationMixResponse>> GetRecommendationMix(
         [FromRoute] string mixId,
+        [FromQuery] string? christmasWindow = null,
         [FromQuery] bool refresh = false,
         [FromQuery] bool debug = false,
         CancellationToken cancellationToken = default)
@@ -1410,7 +1411,7 @@ public class JanthinaController : ControllerBase
         }
 
         var response = await _recommendations
-            .BuildMixAsync(userId, mixId, refresh, debug, cancellationToken)
+            .BuildMixAsync(userId, mixId, refresh, debug, cancellationToken, christmasWindow)
             .ConfigureAwait(false);
         if (response is null)
         {
@@ -1466,8 +1467,12 @@ public class JanthinaController : ControllerBase
             return Unauthorized();
         }
 
-        var ids = await _store.GetExcludedIdsAsync(userId).ConfigureAwait(false);
-        return Ok(new ExclusionsResponse { ItemIds = ids.ToList() });
+        var entries = await _store.GetTypedExclusionsAsync(userId).ConfigureAwait(false);
+        return Ok(new ExclusionsResponse
+        {
+            Items = entries.Select(e => new ExclusionEntryDto(e.Kind, e.Id)).ToList(),
+            ItemIds = entries.Select(e => e.Id).Distinct().ToList()
+        });
     }
 
     [HttpPost("Exclusions/{itemId}")]
@@ -1480,19 +1485,31 @@ public class JanthinaController : ControllerBase
             return Unauthorized();
         }
 
-        await _store.SetExcludedAsync(userId, itemId, true, request?.ItemKind ?? "song").ConfigureAwait(false);
-        return Ok(new { itemId, excluded = true });
+        var kind = JanthinaStore.ExclusionKind(request?.ItemKind ?? "song");
+        if (!Guid.TryParse(itemId, out var id) || kind == null)
+        {
+            return BadRequest();
+        }
+
+        await _store.SetExcludedAsync(userId, itemId, true, kind).ConfigureAwait(false);
+        return Ok(new { itemId = id.ToString("N"), itemKind = kind, excluded = true });
     }
 
     [HttpDelete("Exclusions/{itemId}")]
-    public async Task<IActionResult> RemoveExclusion([FromRoute] string itemId)
+    public async Task<IActionResult> RemoveExclusion([FromRoute] string itemId, [FromQuery] string? itemKind = null)
     {
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
         }
 
-        await _store.SetExcludedAsync(userId, itemId, false).ConfigureAwait(false);
-        return Ok(new { itemId, excluded = false });
+        var kind = JanthinaStore.ExclusionKind(itemKind);
+        if (!Guid.TryParse(itemId, out var id) || (itemKind != null && kind == null))
+        {
+            return BadRequest();
+        }
+
+        await _store.SetExcludedAsync(userId, itemId, false, kind).ConfigureAwait(false);
+        return Ok(new { itemId = id.ToString("N"), itemKind = kind, excluded = false });
     }
 }

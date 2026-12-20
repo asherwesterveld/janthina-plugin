@@ -115,7 +115,7 @@ public sealed class JanthinaStore : IDisposable
                 item_id TEXT NOT NULL,
                 item_kind TEXT NOT NULL DEFAULT 'song',
                 excluded_at INTEGER NOT NULL,
-                PRIMARY KEY (user_id, item_id)
+                PRIMARY KEY (user_id, item_kind, item_id)
             );
 
             CREATE TABLE IF NOT EXISTS telemetry_events (
@@ -152,6 +152,37 @@ public sealed class JanthinaStore : IDisposable
         EnsureColumnExists(conn, "media_requests", "sheet_ack_revision", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumnExists(conn, "media_requests", "sheet_edit_revision", "INTEGER NOT NULL DEFAULT 0");
         UpgradePodcastSync(conn);
+        UpgradeExclusions(conn);
+    }
+
+    private static void UpgradeExclusions(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT pk FROM pragma_table_info('excluded_recommendations') WHERE name = 'item_kind';";
+        if (Convert.ToInt32(cmd.ExecuteScalar()) == 0)
+        {
+            // The original key collapsed kinds and allowed D/N duplicates.
+            cmd.CommandText = """
+                ALTER TABLE excluded_recommendations RENAME TO legacy_exclusions;
+                CREATE TABLE excluded_recommendations (
+                    user_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    item_kind TEXT NOT NULL DEFAULT 'song',
+                    excluded_at INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, item_kind, item_id)
+                );
+                INSERT OR REPLACE INTO excluded_recommendations
+                    SELECT user_id, lower(replace(trim(item_id, ' {}()'), '-', '')),
+                           lower(trim(item_kind)), excluded_at
+                    FROM legacy_exclusions ORDER BY excluded_at;
+                DROP TABLE legacy_exclusions;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        tx.Commit();
     }
 
     private static void UpgradePodcastSync(SqliteConnection conn)
@@ -1078,53 +1109,78 @@ public sealed class JanthinaStore : IDisposable
         }
     }
 
-    public async Task<HashSet<string>> GetExcludedIdsAsync(Guid userId)
+    public static string? ExclusionKind(string? value) => value?.Trim().ToLowerInvariant() switch
     {
-        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        "song" => "song",
+        "album" => "album",
+        "artist" => "artist",
+        _ => null
+    };
+
+    public async Task<HashSet<string>> GetExcludedIdsAsync(Guid userId) =>
+        (await GetTypedExclusionsAsync(userId).ConfigureAwait(false))
+            .Select(entry => entry.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    public async Task<HashSet<(string Kind, string Id)>> GetTypedExclusionsAsync(Guid userId)
+    {
+        var result = new HashSet<(string Kind, string Id)>();
         await using var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync().ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT item_id FROM excluded_recommendations WHERE user_id = $uid;";
+        cmd.CommandText = "SELECT item_kind, item_id FROM excluded_recommendations WHERE user_id = $uid;";
         cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
         await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
         while (await reader.ReadAsync().ConfigureAwait(false))
         {
-            result.Add(reader.GetString(0));
+            if (ExclusionKind(reader.GetString(0)) is { } kind && Guid.TryParse(reader.GetString(1), out var id))
+            {
+                result.Add((kind, id.ToString("N")));
+            }
         }
 
         return result;
     }
 
-    public async Task SetExcludedAsync(Guid userId, string itemId, bool excluded, string itemKind = "song")
+    public async Task SetExcludedAsync(Guid userId, string itemId, bool excluded, string? itemKind = null)
     {
+        var id = Guid.Parse(itemId).ToString("N");
+        var kind = itemKind == null && !excluded ? null :
+            ExclusionKind(itemKind ?? "song") ?? throw new ArgumentException("Invalid exclusion kind", nameof(itemKind));
         await _writeLock.WaitAsync().ConfigureAwait(false);
         try
         {
             await using var conn = new SqliteConnection(_connectionString);
             await conn.OpenAsync().ConfigureAwait(false);
+            using var tx = conn.BeginTransaction();
             await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+            cmd.Parameters.AddWithValue("$iid", id);
+            cmd.Parameters.AddWithValue("$kind", (object?)kind ?? DBNull.Value);
             if (excluded)
             {
                 cmd.CommandText = """
-                    INSERT INTO excluded_recommendations (user_id, item_id, item_kind, excluded_at)
-                    VALUES ($uid, $iid, $kind, $ts)
-                    ON CONFLICT(user_id, item_id) DO UPDATE SET
-                        item_kind = excluded.item_kind,
-                        excluded_at = excluded.excluded_at;
+                    INSERT OR REPLACE INTO excluded_recommendations (user_id, item_id, item_kind, excluded_at)
+                    VALUES ($uid, $iid, $kind, $ts);
                     """;
-                cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
-                cmd.Parameters.AddWithValue("$iid", itemId);
-                cmd.Parameters.AddWithValue("$kind", itemKind);
                 cmd.Parameters.AddWithValue("$ts", NowMs());
             }
             else
             {
-                cmd.CommandText = "DELETE FROM excluded_recommendations WHERE user_id = $uid AND item_id = $iid;";
-                cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
-                cmd.Parameters.AddWithValue("$iid", itemId);
+                // Older clients delete by ID alone.
+                cmd.CommandText = """
+                    DELETE FROM excluded_recommendations WHERE user_id = $uid AND item_id = $iid
+                        AND ($kind IS NULL OR item_kind = $kind);
+                    """;
             }
 
             await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            cmd.Parameters.Clear();
+            cmd.CommandText = "DELETE FROM recommendation_cache WHERE cache_key GLOB $mix OR cache_key GLOB $dial;";
+            cmd.Parameters.AddWithValue("$mix", $"mix:{userId:N}:*");
+            cmd.Parameters.AddWithValue("$dial", $"speeddial:{userId:N}:*");
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            tx.Commit();
         }
         finally
         {

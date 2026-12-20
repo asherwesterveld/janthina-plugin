@@ -26,6 +26,60 @@ public sealed class JanthinaStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Exclusions_KeepKindsAndInvalidateOnlyOwnersCachesOnBothChanges()
+    {
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var id = Guid.NewGuid();
+        var mix = $"mix:{owner:N}:supermix";
+        var dial = $"speeddial:{owner:N}:all:2:0";
+        var untouched = $"mix:{other:N}:supermix";
+        await _store.SetCacheAsync(untouched, "other");
+        await _store.SetCacheAsync(mix, "old");
+        await _store.SetCacheAsync(dial, "old");
+        await _store.SetExcludedAsync(owner, id.ToString("D").ToUpperInvariant(), true, "Artist");
+        Assert.Null(await _store.GetCacheAsync(mix));
+        Assert.Null(await _store.GetCacheAsync(dial));
+        await _store.SetExcludedAsync(owner, id.ToString("N"), true, "album");
+        Assert.Equal(id.ToString("N"), Assert.Single(await _store.GetExcludedIdsAsync(owner)));
+        Assert.Contains(("artist", id.ToString("N")), await _store.GetTypedExclusionsAsync(owner));
+        await _store.SetCacheAsync(mix, "filtered");
+        await _store.SetExcludedAsync(owner, id.ToString("N"), false, "artist");
+        Assert.Equal(("album", id.ToString("N")), Assert.Single(await _store.GetTypedExclusionsAsync(owner)));
+        Assert.Null(await _store.GetCacheAsync(mix));
+        Assert.NotNull(await _store.GetCacheAsync(untouched));
+        Assert.Empty(await _store.GetExcludedIdsAsync(other));
+        await _store.SetExcludedAsync(owner, id.ToString(), false);
+        Assert.Empty(await _store.GetExcludedIdsAsync(owner));
+    }
+
+    [Fact]
+    public async Task Exclusions_UpgradeLegacyRowsAndAllowCanonicalRemoval()
+    {
+        var user = Guid.NewGuid();
+        var id = Guid.NewGuid();
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={_dbPath}"))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                DROP TABLE excluded_recommendations;
+                CREATE TABLE excluded_recommendations(user_id TEXT, item_id TEXT, item_kind TEXT,
+                    excluded_at INTEGER, PRIMARY KEY(user_id, item_id));
+                INSERT INTO excluded_recommendations VALUES($user, $id, 'Artist', 10);
+                """;
+            cmd.Parameters.AddWithValue("$user", user.ToString());
+            cmd.Parameters.AddWithValue("$id", id.ToString().ToUpperInvariant());
+            cmd.ExecuteNonQuery();
+        }
+
+        using var upgraded = new JanthinaStore(_dbPath);
+        Assert.Equal(("artist", id.ToString("N")), Assert.Single(await upgraded.GetTypedExclusionsAsync(user)));
+        await upgraded.SetExcludedAsync(user, id.ToString("N"), false, "artist");
+        Assert.Empty(await upgraded.GetExcludedIdsAsync(user));
+    }
+
+    [Fact]
     public async Task PodcastSync_IsolatesUsersAndResolvesLww()
     {
         var userA = Guid.NewGuid();

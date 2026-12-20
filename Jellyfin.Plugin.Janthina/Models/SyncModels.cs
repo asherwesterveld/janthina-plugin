@@ -264,7 +264,10 @@ public sealed class ExclusionRequestDto
     public string ItemKind { get; set; } = "song";
 }
 
+public sealed record ExclusionEntryDto(string ItemKind, string ItemId);
+
 public sealed class ExclusionsResponse
 {
+    public List<ExclusionEntryDto> Items { get; set; } = [];
     public List<string> ItemIds { get; set; } = [];
 }
