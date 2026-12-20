@@ -62,6 +62,60 @@ public sealed class AudioMuseClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// Searches AudioMuse-AI via CLAP text search with a strict timeout for live endpoints.
+    /// Falls back gracefully to an empty list if unreachable or unsupported.
+    /// </summary>
+    public async Task<IReadOnlyList<Guid>> SearchByTextAsync(
+        string baseUrl,
+        string? apiToken,
+        string query,
+        int limit = 200,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(query))
+        {
+            return [];
+        }
+
+        var trimmed = baseUrl.Trim().TrimEnd('/');
+        var encoded = Uri.EscapeDataString(query.Trim());
+        var url = $"{trimmed}/api/search_by_text?query={encoded}&n={Math.Clamp(limit, 1, 250)}";
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (!string.IsNullOrWhiteSpace(apiToken))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiToken.Trim());
+        }
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(timeout ?? TimeSpan.FromSeconds(2));
+
+        try
+        {
+            using var res = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("AudioMuse-AI text search returned HTTP {StatusCode} for {Url}", (int)res.StatusCode, url);
+                return [];
+            }
+
+            var json = await res.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            return ParseSimilarTrackIds(json);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("AudioMuse-AI text search timed out for query '{Query}'", query);
+            return [];
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "AudioMuse-AI text search failed for {Url}", url);
+            return [];
+        }
+    }
+
     public static List<Guid> ParseSimilarTrackIds(string json)
     {
         var result = new List<Guid>();

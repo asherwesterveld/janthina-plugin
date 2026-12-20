@@ -104,12 +104,37 @@ public sealed class JanthinaStore : IDisposable
                 val INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS excluded_recommendations (
+                user_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                item_kind TEXT NOT NULL DEFAULT 'song',
+                excluded_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS telemetry_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                item_id TEXT,
+                payload_json TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS recommendation_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_podcast_subs_user_updated
                 ON podcast_subscriptions (user_id, updated_at);
             CREATE INDEX IF NOT EXISTS idx_episode_states_user_updated
                 ON episode_states (user_id, updated_at);
             CREATE INDEX IF NOT EXISTS idx_media_requests_user_created
                 ON media_requests (user_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_telemetry_user_type_created
+                ON telemetry_events (user_id, event_type, created_at);
             """;
         cmd.ExecuteNonQuery();
 
@@ -892,6 +917,184 @@ public sealed class JanthinaStore : IDisposable
                 """;
             cmd.Parameters.AddWithValue("$cutoff", cutoff);
             return await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<HashSet<string>> GetExcludedIdsAsync(Guid userId)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT item_id FROM excluded_recommendations WHERE user_id = $uid;";
+        cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            result.Add(reader.GetString(0));
+        }
+
+        return result;
+    }
+
+    public async Task SetExcludedAsync(Guid userId, string itemId, bool excluded, string itemKind = "song")
+    {
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            if (excluded)
+            {
+                cmd.CommandText = """
+                    INSERT INTO excluded_recommendations (user_id, item_id, item_kind, excluded_at)
+                    VALUES ($uid, $iid, $kind, $ts)
+                    ON CONFLICT(user_id, item_id) DO UPDATE SET
+                        item_kind = excluded.item_kind,
+                        excluded_at = excluded.excluded_at;
+                    """;
+                cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+                cmd.Parameters.AddWithValue("$iid", itemId);
+                cmd.Parameters.AddWithValue("$kind", itemKind);
+                cmd.Parameters.AddWithValue("$ts", NowMs());
+            }
+            else
+            {
+                cmd.CommandText = "DELETE FROM excluded_recommendations WHERE user_id = $uid AND item_id = $iid;";
+                cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+                cmd.Parameters.AddWithValue("$iid", itemId);
+            }
+
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task InsertTelemetryEventsAsync(
+        Guid userId,
+        IEnumerable<(string EventType, string? ItemId, string? PayloadJson, long CreatedAt)> events)
+    {
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var tx = conn.BeginTransaction();
+            foreach (var ev in events)
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO telemetry_events (user_id, event_type, item_id, payload_json, created_at)
+                    VALUES ($uid, $type, $iid, $payload, $ts);
+                    """;
+                cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+                cmd.Parameters.AddWithValue("$type", ev.EventType);
+                cmd.Parameters.AddWithValue("$iid", (object?)ev.ItemId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$payload", (object?)ev.PayloadJson ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$ts", ev.CreatedAt > 0 ? ev.CreatedAt : NowMs());
+                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<Dictionary<string, int>> GetEarlySkipCountsAsync(Guid userId)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT item_id, COUNT(*)
+            FROM telemetry_events
+            WHERE user_id = $uid AND event_type = 'early_skip' AND item_id IS NOT NULL
+            GROUP BY item_id;
+            """;
+        cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            counts[reader.GetString(0)] = reader.GetInt32(1);
+        }
+
+        return counts;
+    }
+
+    public async Task<Dictionary<string, int>> GetRecentImpressionsAsync(Guid userId, long sinceMs)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT item_id, COUNT(*)
+            FROM telemetry_events
+            WHERE user_id = $uid
+              AND event_type = 'speed_dial_impression'
+              AND item_id IS NOT NULL
+              AND created_at >= $since
+            GROUP BY item_id;
+            """;
+        cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+        cmd.Parameters.AddWithValue("$since", sinceMs);
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            counts[reader.GetString(0)] = reader.GetInt32(1);
+        }
+
+        return counts;
+    }
+
+    public async Task<(string PayloadJson, long UpdatedAt)?> GetCacheAsync(string cacheKey)
+    {
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT payload_json, updated_at FROM recommendation_cache WHERE cache_key = $key LIMIT 1;";
+        cmd.Parameters.AddWithValue("$key", cacheKey);
+        await using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        if (await reader.ReadAsync().ConfigureAwait(false))
+        {
+            return (reader.GetString(0), reader.GetInt64(1));
+        }
+
+        return null;
+    }
+
+    public async Task SetCacheAsync(string cacheKey, string payloadJson, long? nowMsOverride = null)
+    {
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync().ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO recommendation_cache (cache_key, payload_json, updated_at)
+                VALUES ($key, $json, $ts)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("$key", cacheKey);
+            cmd.Parameters.AddWithValue("$json", payloadJson);
+            cmd.Parameters.AddWithValue("$ts", nowMsOverride ?? NowMs());
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
         }
         finally
         {

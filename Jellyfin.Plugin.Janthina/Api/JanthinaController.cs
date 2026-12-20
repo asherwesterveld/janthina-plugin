@@ -29,6 +29,7 @@ public class JanthinaController : ControllerBase
     private readonly IUserDataManager _userDataManager;
     private readonly AudioMuseClient _audioMuse;
     private readonly GoogleSheetsSyncClient _sheets;
+    private readonly RecommendationEngine _recommendations;
 
     public JanthinaController(
         JanthinaStore store,
@@ -36,7 +37,8 @@ public class JanthinaController : ControllerBase
         IUserManager userManager,
         IUserDataManager userDataManager,
         AudioMuseClient audioMuse,
-        GoogleSheetsSyncClient sheets)
+        GoogleSheetsSyncClient sheets,
+        RecommendationEngine recommendations)
     {
         _store = store;
         _libraryManager = libraryManager;
@@ -44,6 +46,7 @@ public class JanthinaController : ControllerBase
         _userDataManager = userDataManager;
         _audioMuse = audioMuse;
         _sheets = sheets;
+        _recommendations = recommendations;
     }
 
     private bool TryGetUserId(out Guid userId)
@@ -1404,4 +1407,142 @@ public class JanthinaController : ControllerBase
         AlbumId = audio.AlbumEntity?.Id,
         RunTimeTicks = audio.RunTimeTicks
     };
+
+    // =========================================================================
+    // Sprint 6: Recommendations, Mixes, Explainability, Exclusions & Telemetry
+    // =========================================================================
+
+    [HttpGet("Recommendations/SpeedDial")]
+    public async Task<ActionResult<SpeedDialResponse>> GetSpeedDial(
+        [FromQuery] string? mood = null,
+        [FromQuery] int? kidsQuota = null,
+        [FromQuery] string? christmasWindow = null,
+        [FromQuery] bool debug = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var response = await _recommendations
+            .BuildSpeedDialAsync(userId, mood, kidsQuota, christmasWindow, debug, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(response);
+    }
+
+    [HttpGet("Recommendations/Hub")]
+    public async Task<ActionResult<MixHubResponse>> GetMixHub(
+        [FromQuery] string? christmasWindow = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var response = await _recommendations
+            .BuildMixHubAsync(userId, christmasWindow, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(response);
+    }
+
+    [HttpGet("Recommendations/Mix/{mixId}")]
+    public async Task<ActionResult<RecommendationMixResponse>> GetRecommendationMix(
+        [FromRoute] string mixId,
+        [FromQuery] bool refresh = false,
+        [FromQuery] bool debug = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var response = await _recommendations
+            .BuildMixAsync(userId, mixId, refresh, debug, cancellationToken)
+            .ConfigureAwait(false);
+        if (response is null)
+        {
+            return NotFound();
+        }
+
+        return Ok(response);
+    }
+
+    [HttpPost("Recommendations/Radio")]
+    public async Task<ActionResult<RecommendationMixResponse>> BuildRadio(
+        [FromBody] RadioRequestDto request,
+        [FromQuery] bool debug = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var response = await _recommendations
+            .BuildRadioAsync(userId, request, debug, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(response);
+    }
+
+    [HttpPost("Telemetry/Events")]
+    public async Task<IActionResult> PostTelemetryEvents([FromBody] TelemetryBatchRequest request)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        if (request?.Events is null || request.Events.Count == 0)
+        {
+            return Ok(new { accepted = 0 });
+        }
+
+        var mapped = request.Events
+            .Where(e => !string.IsNullOrWhiteSpace(e.EventType))
+            .Select(e => (e.EventType.Trim(), e.ItemId, e.PayloadJson, e.CreatedAt))
+            .ToList();
+        await _store.InsertTelemetryEventsAsync(userId, mapped).ConfigureAwait(false);
+        return Ok(new { accepted = mapped.Count });
+    }
+
+    [HttpGet("Exclusions")]
+    public async Task<ActionResult<ExclusionsResponse>> GetExclusions()
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var ids = await _store.GetExcludedIdsAsync(userId).ConfigureAwait(false);
+        return Ok(new ExclusionsResponse { ItemIds = ids.ToList() });
+    }
+
+    [HttpPost("Exclusions/{itemId}")]
+    public async Task<IActionResult> AddExclusion(
+        [FromRoute] string itemId,
+        [FromBody] ExclusionRequestDto? request = null)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        await _store.SetExcludedAsync(userId, itemId, true, request?.ItemKind ?? "song").ConfigureAwait(false);
+        return Ok(new { itemId, excluded = true });
+    }
+
+    [HttpDelete("Exclusions/{itemId}")]
+    public async Task<IActionResult> RemoveExclusion([FromRoute] string itemId)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        await _store.SetExcludedAsync(userId, itemId, false).ConfigureAwait(false);
+        return Ok(new { itemId, excluded = false });
+    }
 }

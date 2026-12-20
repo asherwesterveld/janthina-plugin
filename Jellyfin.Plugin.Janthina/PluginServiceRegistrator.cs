@@ -22,5 +22,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         });
         serviceCollection.AddSingleton<AudioMuseClient>();
         serviceCollection.AddSingleton<GoogleSheetsSyncClient>();
+        serviceCollection.AddSingleton<RecommendationEngine>();
     }
 }
