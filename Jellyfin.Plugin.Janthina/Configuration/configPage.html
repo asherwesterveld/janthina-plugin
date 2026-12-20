@@ -62,9 +62,9 @@
           </div>
 
           <div class="inputContainer">
-            <label class="inputLabel inputLabelUnfocused" for="GoogleSheetsWebhookSecret">Google Sheets Webhook Secret (optional)</label>
+            <label class="inputLabel inputLabelUnfocused" for="GoogleSheetsWebhookSecret">Google Sheets Webhook Secret (required for Sheets)</label>
             <input id="GoogleSheetsWebhookSecret" name="GoogleSheetsWebhookSecret" type="password" is="emby-input" />
-            <div class="fieldDescription">Optional shared secret matching SECRET in your Google Apps Script.</div>
+            <div class="fieldDescription">Required for sync. Match SECRET in the current version of google-apps-script/Code.gs and redeploy the script after upgrading.</div>
           </div>
 
           <div class="inputContainer">

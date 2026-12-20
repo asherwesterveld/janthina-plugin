@@ -35,17 +35,8 @@ public class JanthinaMaintenanceTask : IScheduledTask
         await _store.PruneOldTombstonesAsync(retentionDays).ConfigureAwait(false);
         progress.Report(60);
 
-        if (!string.IsNullOrWhiteSpace(cfg?.GoogleSheetsWebhookUrl))
-        {
-            var statuses = await _sheets.PullStatusesAsync(
-                cfg.GoogleSheetsWebhookUrl,
-                cfg.GoogleSheetsWebhookSecret,
-                cancellationToken).ConfigureAwait(false);
-            if (statuses.Count > 0)
-            {
-                await _store.ApplySheetStatusUpdatesAsync(statuses).ConfigureAwait(false);
-            }
-        }
+        await _sheets.SyncAsync(_store, cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret,
+            cancellationToken).ConfigureAwait(false);
 
         progress.Report(100);
     }

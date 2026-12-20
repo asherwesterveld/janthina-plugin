@@ -36,14 +36,19 @@ public sealed class PodcastSubscriptionDto
 public sealed class EpisodeStateDto
 {
     public string EpisodeId { get; set; } = string.Empty;
-    public bool Played { get; set; }
-    public int InboxState { get; set; }
-    public long PositionMs { get; set; }
+    // Null means omitted. False and zero are edits, including completion resets.
+    public bool? Played { get; set; }
+    public int? InboxState { get; set; }
+    public long? PositionMs { get; set; }
+    public long? PlayedUpdatedAt { get; set; }
+    public long? InboxUpdatedAt { get; set; }
+    public long? PositionUpdatedAt { get; set; }
     public long UpdatedAt { get; set; }
 }
 
 public sealed class PodcastSyncRequest
 {
+    public int? CursorVersion { get; set; }
     public long SinceMs { get; set; }
     public List<PodcastSubscriptionDto> Subscriptions { get; set; } = [];
     public List<EpisodeStateDto> EpisodeStates { get; set; } = [];
@@ -51,6 +56,8 @@ public sealed class PodcastSyncRequest
 
 public sealed class PodcastSyncResponse
 {
+    public const int CurrentVersion = 2;
+    public int CursorVersion { get; set; } = CurrentVersion;
     public long ServerTimeMs { get; set; }
     public List<PodcastSubscriptionDto> Subscriptions { get; set; } = [];
     public List<EpisodeStateDto> EpisodeStates { get; set; } = [];

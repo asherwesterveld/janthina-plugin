@@ -278,21 +278,18 @@ public sealed class JanthinaStoreTests : IDisposable
         Assert.NotNull(adminUpdated);
         Assert.Equal("rejected", adminUpdated.Status);
 
-        var applied = await _store.ApplySheetStatusUpdatesAsync(new Dictionary<string, string>
+        await _store.AcknowledgeSheetRequestAsync(created.Id, revision: 3);
+        var applied = await _store.ApplySheetStatusUpdatesAsync(new Dictionary<string, SheetStatus>
         {
-            [created.Id] = "fulfilled"
+            [created.Id] = new("fulfilled", Revision: 3, EditRevision: 1)
         });
         Assert.Equal(1, applied);
 
         var list = await _store.GetMediaRequestsAsync(userA);
         Assert.Equal("fulfilled", list[0].Status);
 
-        var parsed = GoogleSheetsSyncClient.ParseStatusMap("{\"statuses\":{\"abc\":\"fulfilled\",\"def\":\"pending\"}}");
-        Assert.Equal("fulfilled", parsed["abc"]);
-        Assert.Equal("pending", parsed["def"]);
-
         using var sheetsClient = new GoogleSheetsSyncClient(Microsoft.Extensions.Logging.Abstractions.NullLogger<GoogleSheetsSyncClient>.Instance);
-        var noSecretRes = await sheetsClient.PullStatusesAsync("https://script.google.com/macros/s/test/exec", "");
-        Assert.Empty(noSecretRes);
+        var noSecretRes = await sheetsClient.PullStatusesAsync("https://bridge.invalid", "");
+        Assert.Null(noSecretRes);
     }
 }

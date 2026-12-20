@@ -88,12 +88,18 @@ public class JanthinaController : ControllerBase
         return Ok(await _store.GetPodcastSyncAsync(userId, since).ConfigureAwait(false));
     }
 
-    [HttpPost("podcasts/sync")]
+    [HttpPost("podcasts/sync/v2")]
     public async Task<ActionResult<PodcastSyncResponse>> PostPodcastSync([FromBody] PodcastSyncRequest request)
     {
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
+        }
+
+        // Never reinterpret a legacy whole-row timestamp as per-field clocks.
+        if (request.CursorVersion != PodcastSyncResponse.CurrentVersion)
+        {
+            return BadRequest("Podcast sync requires the matching Janthina client.");
         }
 
         return Ok(await _store.MergePodcastSyncAsync(userId, request).ConfigureAwait(false));
@@ -148,8 +154,7 @@ public class JanthinaController : ControllerBase
 
         var username = _userManager.GetUserById(userId)?.Username;
         var created = await _store.CreateMediaRequestAsync(userId, dto, username).ConfigureAwait(false);
-        var cfg = Plugin.Instance?.Configuration;
-        _ = _sheets.PushUpsertAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, created);
+        await PullAndPushSheetAsync(HttpContext.RequestAborted, created.Id).ConfigureAwait(false);
         return Created($"Janthina/requests/{created.Id}", created);
     }
 
@@ -169,8 +174,7 @@ public class JanthinaController : ControllerBase
             return NotFound();
         }
 
-        var cfg = Plugin.Instance?.Configuration;
-        _ = _sheets.PushUpsertAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, updated);
+        await PullAndPushSheetAsync(HttpContext.RequestAborted, updated.Id).ConfigureAwait(false);
         return Ok(updated);
     }
 
@@ -188,12 +192,12 @@ public class JanthinaController : ControllerBase
             return NotFound();
         }
 
-        var cfg = Plugin.Instance?.Configuration;
-        _ = _sheets.PushDeleteAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, id);
+        await PullAndPushSheetAsync(HttpContext.RequestAborted, id).ConfigureAwait(false);
         return NoContent();
     }
 
     [HttpPost("requests/sync-sheet")]
+    [Authorize(Policy = "RequiresElevation")]
     public async Task<ActionResult<List<MediaRequestDto>>> SyncRequestsWithSheet()
     {
         if (!TryGetUserId(out var userId))
@@ -238,8 +242,7 @@ public class JanthinaController : ControllerBase
             return NotFound();
         }
 
-        var cfg = Plugin.Instance?.Configuration;
-        _ = _sheets.PushUpsertAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, updated);
+        await PullAndPushSheetAsync(HttpContext.RequestAborted, updated.Id).ConfigureAwait(false);
         return Ok(updated);
     }
 
@@ -253,68 +256,15 @@ public class JanthinaController : ControllerBase
             return NotFound();
         }
 
-        var cfg = Plugin.Instance?.Configuration;
-        _ = _sheets.PushDeleteAsync(cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret, id);
+        await PullAndPushSheetAsync(HttpContext.RequestAborted, id).ConfigureAwait(false);
         return NoContent();
     }
 
-    private async Task PullAndPushSheetAsync(CancellationToken ct)
+    private Task PullAndPushSheetAsync(CancellationToken ct, string? requestId = null)
     {
         var cfg = Plugin.Instance?.Configuration;
-        if (string.IsNullOrWhiteSpace(cfg?.GoogleSheetsWebhookUrl))
-        {
-            return;
-        }
-
-        var statuses = await _sheets.PullStatusesAsync(
-            cfg.GoogleSheetsWebhookUrl,
-            cfg.GoogleSheetsWebhookSecret,
-            ct).ConfigureAwait(false);
-
-        if (statuses.Count > 0)
-        {
-            await _store.ApplySheetStatusUpdatesAsync(statuses).ConfigureAwait(false);
-        }
-
-        var all = await _store.GetAllMediaRequestsWithUserIdsAsync().ConfigureAwait(false);
-        foreach (var (uid, item) in all)
-        {
-            var pushedItem = item;
-            var backfilled = false;
-            if (string.IsNullOrWhiteSpace(item.Username) && uid != Guid.Empty)
-            {
-                var uname = _userManager.GetUserById(uid)?.Username;
-                if (!string.IsNullOrWhiteSpace(uname))
-                {
-                    await _store.BackfillRequestUsernameAsync(item.Id, uname).ConfigureAwait(false);
-                    pushedItem = new MediaRequestDto
-                    {
-                        Id = item.Id,
-                        Title = item.Title,
-                        Artist = item.Artist,
-                        Album = item.Album,
-                        Kind = item.Kind,
-                        ExternalId = item.ExternalId,
-                        SourceUrl = item.SourceUrl,
-                        Notes = item.Notes,
-                        Username = uname,
-                        Status = item.Status,
-                        CreatedAt = item.CreatedAt,
-                        UpdatedAt = item.UpdatedAt
-                    };
-                    backfilled = true;
-                }
-            }
-
-            if (backfilled || !statuses.ContainsKey(item.Id))
-            {
-                await _sheets.PushUpsertAsync(
-                    cfg.GoogleSheetsWebhookUrl,
-                    cfg.GoogleSheetsWebhookSecret,
-                    pushedItem,
-                    ct).ConfigureAwait(false);
-            }
-        }
+        return _sheets.SyncAsync(_store, cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret,
+            ct, requestId, uid => _userManager.GetUserById(uid)?.Username);
     }
 
     [HttpGet("artists/followed")]
