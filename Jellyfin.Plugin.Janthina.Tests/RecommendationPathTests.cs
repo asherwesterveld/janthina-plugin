@@ -166,7 +166,33 @@ public sealed class RecommendationPathTests : IDisposable
         Assert.Equal(played.GeneratedAtMs, again.GeneratedAtMs);
         var refreshed = await _engine.BuildMixAsync(_user, "supermix", true, false);
         Assert.NotEqual(played.Items.First().Id, refreshed!.Items.First().Id);
-        Assert.Empty((await _engine.BuildSpeedDialAsync(_user, "chill", null, null, false)).Tiles);
+        var chillDial = await _engine.BuildSpeedDialAsync(_user, "chill", null, null, false);
+        Assert.NotEmpty(chillDial.Tiles);
+        Assert.Contains(chillDial.Tiles, t => t.MixId == "chill");
+    }
+
+    [Fact]
+    public async Task MoodMixesPopulateViaMetadataFallbackWhenAudioMuseUnavailable()
+    {
+        var chill = await _engine.BuildMixAsync(_user, "chill", false, false);
+        Assert.NotNull(chill);
+        Assert.True(chill!.Items.Count >= 10);
+        Assert.Equal("jellyfin-mood-fallback", chill.Source);
+
+        var energize = await _engine.BuildMixAsync(_user, "energize", false, false);
+        Assert.NotNull(energize);
+        Assert.True(energize!.Items.Count >= 10);
+        Assert.Equal("jellyfin-mood-fallback", energize.Source);
+    }
+
+    [Fact]
+    public async Task SpeedDialAllowsUpTo27Tiles()
+    {
+        _tracks.AddRange(Enumerable.Range(12, 24).Select(i => new Track(
+            Guid.NewGuid(), $"Song {i}", $"Artist {i}", $"artist-{i}", "Album", Guid.NewGuid(), Guid.NewGuid(),
+            null, DateTime.UtcNow, [], ["adult"], 2, false, DateTime.UtcNow, 0, 0)));
+        var dial = await _engine.BuildSpeedDialAsync(_user, null, 0, null, false);
+        Assert.Equal(27, dial.Tiles.Count);
     }
 
     [Fact]

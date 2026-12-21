@@ -61,6 +61,46 @@ public sealed class RecommendationEngine
         ["late-night"] = "moody nocturnal late night downtempo music"
     };
 
+    private static readonly Dictionary<string, string[]> MoodMetadataKeywords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["energize"] = ["rock", "pop", "electronic", "dance", "edm", "punk", "funk", "disco", "indie", "power", "symphonic", "metal", "alternative", "upbeat", "energy", "energetic", "party"],
+        ["chill"] = ["chill", "ambient", "acoustic", "folk", "lounge", "downtempo", "lo-fi", "lofi", "soft", "easy", "jazz", "soul", "r&b", "bossa", "indie", "ballad", "calm", "dream"],
+        ["focus"] = ["instrumental", "ambient", "classical", "piano", "soundtrack", "score", "post-rock", "minimal", "electronic", "study", "focus", "synth", "new age", "orchestral"],
+        ["workout"] = ["metal", "rock", "electronic", "edm", "dance", "hip-hop", "hip hop", "rap", "punk", "hard", "industrial", "dubstep", "trap", "gym", "workout", "power", "fast"],
+        ["sad"] = ["ballad", "acoustic", "indie", "folk", "emo", "slow", "melanchol", "sad", "blues", "soul", "gothic", "dark", "alternative", "piano", "vocal"],
+        ["late-night"] = ["downtempo", "ambient", "electronic", "trip-hop", "trip hop", "synthwave", "jazz", "r&b", "soul", "gothic", "dark", "nocturnal", "night", "chill", "lo-fi", "lofi"],
+        ["kids-dance"] = ["dance", "pop", "party", "upbeat", "kids", "children", "disney", "fun", "happy"],
+        ["kids-bedtime"] = ["lullaby", "sleep", "calm", "soft", "acoustic", "piano", "classical", "bedtime", "gentle", "quiet"]
+    };
+
+    private static double ComputeMoodMetadataScore(string moodKey, TrackCandidate c)
+    {
+        if (!MoodMetadataKeywords.TryGetValue(moodKey, out var keywords) || keywords.Length == 0)
+        {
+            return 0.0;
+        }
+
+        var matches = 0;
+        foreach (var kw in keywords)
+        {
+            if (c.Genres.Any(g => !string.IsNullOrWhiteSpace(g) && g.Contains(kw, StringComparison.OrdinalIgnoreCase)) ||
+                c.Tags.Any(t => !string.IsNullOrWhiteSpace(t) && t.Contains(kw, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(c.Album) && c.Album.Contains(kw, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(c.Title) && c.Title.Contains(kw, StringComparison.OrdinalIgnoreCase)))
+            {
+                matches++;
+            }
+        }
+
+        return matches == 0 ? 0.0 : Math.Clamp(matches / 3.0, 0.25, 1.0);
+    }
+
+    private static double DeterministicMoodTieBreaker(string moodKey, Guid trackId)
+    {
+        var hash = HashCode.Combine(moodKey.ToLowerInvariant(), trackId);
+        return ((uint)hash % 1000) / 1000.0;
+    }
+
     private readonly JanthinaStore _store;
     private readonly ILibraryManager _libraryManager;
     private readonly IUserManager _userManager;
@@ -521,7 +561,7 @@ public sealed class RecommendationEngine
 
         foreach (var (track, score) in anchorPool)
         {
-            if (tiles.Count >= 18) break;
+            if (tiles.Count >= 27) break;
             var holidayAnchor = normMood is null && track.Tags.Contains("christmas");
             if (holidayAnchor && holidaySlots == 0) continue;
             var artistKey = track.PrimaryArtistId ?? track.Artist;
@@ -668,7 +708,7 @@ public sealed class RecommendationEngine
     }
 
     // A card and playback share one selection. Keep its explanation separate from the public response.
-    private const int MixVersion = 2;
+    private const int MixVersion = 3;
     private sealed record MixSnapshot(RecommendationMixResponse Mix, MixDebugReportDto Report, bool ChristmasActive, int Version);
     private readonly IReadOnlyList<Guid>? _moodHits;
 
@@ -694,7 +734,6 @@ public sealed class RecommendationEngine
             "kids-bedtime" => "quiet gentle sleepy lullaby music",
             _ => MoodQueries.GetValueOrDefault(key)
         };
-        if (audioMuseQuery is not null && _moodHits is null && string.IsNullOrWhiteSpace(cfg.AudioMuseBaseUrl)) return null;
 
         string? LaneRejection(TrackCandidate c)
         {
@@ -757,16 +796,26 @@ public sealed class RecommendationEngine
 
         var clapIds = new Dictionary<Guid, double>();
         var source = "jellyfin";
+        var useMoodMetadataFallback = false;
 
         if (audioMuseQuery is not null)
         {
-            var hits = _moodHits ?? await _audioMuse.SearchByTextAsync(
-                cfg.AudioMuseBaseUrl,
-                cfg.AudioMuseApiToken,
-                audioMuseQuery,
-                200,
-                TimeSpan.FromSeconds(2),
-                ct).ConfigureAwait(false);
+            IReadOnlyList<Guid> hits = [];
+            if (_moodHits is not null)
+            {
+                hits = _moodHits;
+            }
+            else if (!string.IsNullOrWhiteSpace(cfg.AudioMuseBaseUrl) && _audioMuse is not null)
+            {
+                hits = await _audioMuse.SearchByTextAsync(
+                    cfg.AudioMuseBaseUrl,
+                    cfg.AudioMuseApiToken,
+                    audioMuseQuery,
+                    200,
+                    TimeSpan.FromSeconds(5),
+                    ct).ConfigureAwait(false);
+            }
+
             if (hits.Count > 0)
             {
                 source = "audiomuse+jellyfin";
@@ -774,6 +823,11 @@ public sealed class RecommendationEngine
                 {
                     clapIds.TryAdd(hits[i], 1.0 - (double)i / hits.Count);
                 }
+            }
+            else
+            {
+                useMoodMetadataFallback = true;
+                source = "jellyfin-mood-fallback";
             }
         }
 
@@ -788,11 +842,33 @@ public sealed class RecommendationEngine
         }
 
         var genres = key is "discover" or "supermix" ? MixSelection.TopGenres(history) : [];
+        var fallbackMoodMatches = new Dictionary<Guid, double>();
+        var restrictToPositiveMoodMatches = false;
+        if (useMoodMetadataFallback)
+        {
+            var matchedCount = 0;
+            foreach (var c in allCandidates)
+            {
+                if (Rejection(c) is not null) continue;
+                var moodScore = ComputeMoodMetadataScore(key, c);
+                fallbackMoodMatches[c.Id] = moodScore;
+                if (moodScore > 0) matchedCount++;
+            }
+            restrictToPositiveMoodMatches = matchedCount >= 10;
+        }
+
         var filtered = new List<MixSelection.Ranked>();
         foreach (var c in allCandidates)
         {
             var reason = Rejection(c);
-            if (reason is null && audioMuseQuery is not null && !clapIds.ContainsKey(c.Id)) reason = "Not in mood results";
+            if (reason is null && audioMuseQuery is not null && !useMoodMetadataFallback && !clapIds.ContainsKey(c.Id))
+            {
+                reason = "Not in mood results";
+            }
+            else if (reason is null && useMoodMetadataFallback && restrictToPositiveMoodMatches && fallbackMoodMatches.GetValueOrDefault(c.Id) <= 0)
+            {
+                reason = "No mood keyword match";
+            }
             if (reason is not null)
             {
                 Drop(c, reason);
@@ -800,8 +876,9 @@ public sealed class RecommendationEngine
             }
 
             var clap = clapIds.GetValueOrDefault(c.Id);
+            var moodMatch = useMoodMetadataFallback ? fallbackMoodMatches.GetValueOrDefault(c.Id) : 0.0;
             var recent = c.LastPlayedUtc >= now.AddHours(-48);
-            var track = c with { ClapSim = clap };
+            var track = c with { ClapSim = useMoodMetadataFallback ? moodMatch : clap };
             var (score, slice) = key switch
             {
                 "forgotten-favorites" => (c.Affinity, "Rediscovery"),
@@ -817,6 +894,9 @@ public sealed class RecommendationEngine
                     : c.IsFavorite ? "Favorites"
                     : c.Plays > 0 && c.LastPlayedUtc < now.AddDays(-30) && c.Genres.Any(genres.Contains)
                         ? "Rediscovery" : "Library"),
+                _ when useMoodMetadataFallback => (
+                    (0.55 * moodMatch) + (0.35 * c.Affinity) + (0.10 * DeterministicMoodTieBreaker(key, c.Id)) - (recent ? 0.08 : 0),
+                    moodMatch > 0 ? "Mood Match" : "Discovery"),
                 _ => (0.45 * clap + 0.45 * c.Affinity - (recent ? 0.1 : 0), c.Affinity > 0.2 ? "Core" : "Discovery")
             };
             filtered.Add(new(track, score, slice));

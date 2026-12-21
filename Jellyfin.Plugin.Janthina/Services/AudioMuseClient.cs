@@ -90,7 +90,7 @@ public sealed class AudioMuseClient : IDisposable
         }
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(timeout ?? TimeSpan.FromSeconds(2));
+        cts.CancelAfter(timeout ?? TimeSpan.FromSeconds(5));
 
         try
         {
