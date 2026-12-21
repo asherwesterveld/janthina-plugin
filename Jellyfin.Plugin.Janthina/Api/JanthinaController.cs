@@ -1368,6 +1368,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] int? kidsQuota = null,
         [FromQuery] string? christmasWindow = null,
         [FromQuery] bool debug = false,
+        [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
         if (!TryGetUserId(out var userId))
@@ -1376,7 +1377,7 @@ public class JanthinaController : ControllerBase
         }
 
         var response = await _recommendations
-            .BuildSpeedDialAsync(userId, mood, kidsQuota, christmasWindow, debug, cancellationToken)
+            .BuildSpeedDialAsync(userId, mood, kidsQuota, christmasWindow, debug, cancellationToken, utcOffsetMinutes)
             .ConfigureAwait(false);
         return Ok(response);
     }
@@ -1384,6 +1385,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("Recommendations/Hub")]
     public async Task<ActionResult<MixHubResponse>> GetMixHub(
         [FromQuery] string? christmasWindow = null,
+        [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
         if (!TryGetUserId(out var userId))
@@ -1392,7 +1394,7 @@ public class JanthinaController : ControllerBase
         }
 
         var response = await _recommendations
-            .BuildMixHubAsync(userId, christmasWindow, cancellationToken)
+            .BuildMixHubAsync(userId, christmasWindow, cancellationToken, utcOffsetMinutes)
             .ConfigureAwait(false);
         return Ok(response);
     }
@@ -1403,6 +1405,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] string? christmasWindow = null,
         [FromQuery] bool refresh = false,
         [FromQuery] bool debug = false,
+        [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
         if (!TryGetUserId(out var userId))
@@ -1411,7 +1414,7 @@ public class JanthinaController : ControllerBase
         }
 
         var response = await _recommendations
-            .BuildMixAsync(userId, mixId, refresh, debug, cancellationToken, christmasWindow)
+            .BuildMixAsync(userId, mixId, refresh, debug, cancellationToken, christmasWindow, utcOffsetMinutes)
             .ConfigureAwait(false);
         if (response is null)
         {

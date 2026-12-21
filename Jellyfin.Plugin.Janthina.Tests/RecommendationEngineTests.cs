@@ -6,6 +6,16 @@ namespace Jellyfin.Plugin.Janthina.Tests;
 public class RecommendationEngineTests
 {
     [Fact]
+    public void InheritedLabelsNeverCreateTwoPrimaryLanes()
+    {
+        var tags = RecommendationEngine.ResolveTags(["janthina:kids"], null, null,
+            ["adult", "janthina:christmas", "soundtrack", "irrelevant artist tag"]);
+        Assert.True(tags.SetEquals(["kids", "christmas", "soundtrack"]));
+        var designated = RecommendationEngine.ResolveTags(null, null, "library", ["adult"], kidsLibraryIds: ["library"]);
+        Assert.True(designated.SetEquals(["kids"]));
+    }
+
+    [Fact]
     public void ResolveTags_RespectsMultiLabelAndPrecedence()
     {
         // Crossover Kids + Christmas
@@ -28,6 +38,20 @@ public class RecommendationEngineTests
         Assert.DoesNotContain("kids", overridden);
     }
 
+    [Theory]
+    [InlineData(11, 24, 18, 30, 330, 12, 26, true)] // Local midnight starts the window.
+    [InlineData(11, 25, 0, 30, -60, 12, 26, false)]
+    [InlineData(1, 7, 4, 59, -300, 1, 6, true)] // Still Jan 6 in a wrapping window.
+    [InlineData(1, 6, 23, 0, 60, 1, 6, false)]
+    [InlineData(11, 24, 9, 59, int.MaxValue, 12, 26, false)]
+    [InlineData(11, 25, 14, 0, int.MinValue, 12, 26, true)]
+    public void SeasonalWindowUsesBoundedDeviceOffset(
+        int month, int day, int hour, int minute, int offset, int endMonth, int endDay, bool expected)
+    {
+        var utc = new DateTime(2026, month, day, hour, minute, 0, DateTimeKind.Utc);
+        Assert.Equal(expected, RecommendationEngine.IsInSeasonalWindow(utc, 11, 25, endMonth, endDay, offset));
+    }
+
     [Fact]
     public void IsInSeasonalWindow_HandlesStandardAndYearWrap()
     {
@@ -39,6 +63,15 @@ public class RecommendationEngineTests
         Assert.True(RecommendationEngine.IsInSeasonalWindow(new DateTime(2026, 12, 31), 11, 15, 1, 6));
         Assert.True(RecommendationEngine.IsInSeasonalWindow(new DateTime(2027, 1, 3), 11, 15, 1, 6));
         Assert.False(RecommendationEngine.IsInSeasonalWindow(new DateTime(2027, 2, 1), 11, 15, 1, 6));
+    }
+
+    [Fact]
+    public void AnnualBoostUsesCalendarDatesAndNotLastWeeksDecemberPlays()
+    {
+        Assert.Equal(0, RecommendationEngine.ComputeDayOfYearBoost(new(2027, 1, 2), new(2026, 12, 31)));
+        Assert.Equal(0.25, RecommendationEngine.ComputeDayOfYearBoost(new(2025, 3, 1), new(2024, 3, 15)));
+        Assert.Equal(0, RecommendationEngine.ComputeDayOfYearBoost(new(2025, 3, 1), new(2024, 3, 16)));
+        Assert.Equal(0.25, RecommendationEngine.ComputeDayOfYearBoost(new(2027, 1, 2), new(2025, 12, 31)));
     }
 
     [Fact]

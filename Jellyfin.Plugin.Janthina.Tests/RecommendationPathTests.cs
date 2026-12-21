@@ -29,6 +29,64 @@ public sealed class RecommendationPathTests : IDisposable
     }
 
     [Fact]
+    public async Task ARecentlyPlayedHalloweenSongGetsATemporaryDialLiftOutsideOctober()
+    {
+        var now = DateTime.UtcNow;
+        var last = _tracks[^1];
+        _tracks[^1] = last with { Tags = ["adult", "halloween"], LastPlayedUtc = now.AddDays(-1) };
+        var fresh = await _engine.BuildSpeedDialAsync(_user, null, 0, null, false);
+        var id = last.Id.ToString("N");
+        Assert.Equal(id, fresh.Tiles.First(t => t.TileType == "song").Id);
+        _tracks[^1] = _tracks[^1] with { LastPlayedUtc = now.AddDays(-16) };
+        var faded = await _engine.BuildSpeedDialAsync(_user, null, 0, null, false);
+        Assert.True(fresh.Tiles.Single(t => t.Id == id).Score > faded.Tiles.Single(t => t.Id == id).Score);
+    }
+
+    [Fact]
+    public async Task DefaultDialCapsHolidayTilesWithoutCappingExplicitHolidayView()
+    {
+        _tracks.ForEach(t => t.Tags.Add("christmas"));
+        var dial = await _engine.BuildSpeedDialAsync(_user, null, 0, "0101-1231", false);
+        Assert.InRange(dial.Tiles.Count(t => t.MixId == "christmas" || t.Tags.Contains("christmas")), 1, 3);
+        var explicitDial = await _engine.BuildSpeedDialAsync(_user, "christmas", 0, "0101-1231", false);
+        Assert.True(explicitDial.Tiles.Count > 3);
+        _tracks.AddRange(_tracks.Select(t => t with { Id = Guid.NewGuid(), Tags = ["kids", "christmas"] }).ToArray());
+        var mixed = await _engine.BuildSpeedDialAsync(_user, null, 4, "0101-1231", false);
+        Assert.InRange(mixed.Tiles.Count(t => t.Tags.Contains("christmas")), 1, 3);
+    }
+
+    [Fact]
+    public async Task KidsInspectorDoesNotDescribeAnAdultSelection()
+    {
+        _tracks.ForEach(t => { t.Tags.Clear(); t.Tags.Add("kids"); });
+        var dial = await _engine.BuildSpeedDialAsync(_user, "kids", 0, "0101-1231", true);
+        Assert.NotEmpty(dial.Tiles);
+        Assert.Contains("kids", dial.Debug!.ActiveTags);
+        Assert.DoesNotContain("adult", dial.Debug.ActiveTags);
+    }
+
+    [Fact]
+    public async Task ChristmasCannotBypassClosedWindowExceptSeededRadio()
+    {
+        _tracks.ForEach(t => t.Tags.Add("christmas"));
+        _tracks.AddRange(_tracks.Select(t => t with { Id = Guid.NewGuid(), Tags = ["kids", "christmas"] }).ToArray());
+        var closed = DateTime.UtcNow.Month == 1 ? "0201-0228" : "0101-0131";
+        foreach (var id in new[] { "christmas", "kids-christmas" })
+        {
+            var warm = await _engine.BuildMixAsync(_user, id, false, false, christmasWindow: "0101-1231");
+            Assert.NotNull(warm);
+            Assert.All(warm.Items, i => Assert.Equal(id.StartsWith("kids-", StringComparison.Ordinal),
+                _tracks.Single(t => t.Id == i.Id).Tags.Contains("kids")));
+            Assert.Null(await _engine.BuildMixAsync(_user, id, false, false, christmasWindow: closed));
+        }
+        var home = await _engine.BuildSpeedDialAsync(_user, "christmas", 2, closed, false);
+        Assert.Empty(home.Tiles);
+        var radio = await _engine.BuildRadioAsync(_user, new() { SeedItemId = _tracks[0].Id }, false);
+        Assert.NotEmpty(radio.Items);
+        Assert.All(radio.Items, t => Assert.Contains(t.Id, _tracks.Take(12).Select(x => x.Id)));
+    }
+
+    [Fact]
     public async Task KidsPreviewAndPlaybackReuseTheSameMixedLibrarySelection()
     {
         _tracks.AddRange(_tracks.Select(t => t with { Id = Guid.NewGuid(), Tags = ["kids"] }).ToArray());
