@@ -419,7 +419,8 @@ public sealed class RecommendationEngine
         string? christmasWindow,
         bool debug,
         CancellationToken ct = default,
-        int utcOffsetMinutes = 0)
+        int utcOffsetMinutes = 0,
+        bool refresh = false)
     {
         var sw = Stopwatch.StartNew();
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
@@ -479,7 +480,7 @@ public sealed class RecommendationEngine
         // 1. Add seasonal mixes when active
         if (xmasActive && (normMood is null || normMood == "christmas"))
         {
-            var xmasMix = await BuildMixSummaryTileAsync(userId, "christmas", allCandidates, "HOLIDAY", "adult", cfg, ct, xmasActive, debug).ConfigureAwait(false);
+            var xmasMix = await BuildMixSummaryTileAsync(userId, "christmas", allCandidates, "HOLIDAY", "adult", cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
             if (xmasMix is not null)
             {
                 tiles.Add(xmasMix);
@@ -494,7 +495,7 @@ public sealed class RecommendationEngine
             var kidsCandidates = activePool.Where(c => c.Tags.Contains("kids"))
                 .OrderByDescending(c => c.Affinity * 0.6 + c.Recency * 0.4 + RecentHalloweenPlay(c))
                 .ToList();
-            var kidsTile = await BuildMixSummaryTileAsync(userId, "kids-favorites", allCandidates, "KIDS", "kids", cfg, ct, xmasActive, debug).ConfigureAwait(false);
+            var kidsTile = await BuildMixSummaryTileAsync(userId, "kids-favorites", allCandidates, "KIDS", "kids", cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
             if (kidsTile is not null)
             {
                 tiles.Add(kidsTile);
@@ -530,7 +531,7 @@ public sealed class RecommendationEngine
                 : mixId.Contains("christmas", StringComparison.Ordinal) ? "HOLIDAY"
                 : "MIX";
             var lane = mixId.StartsWith("kids-", StringComparison.Ordinal) ? "kids" : "adult";
-            var tile = await BuildMixSummaryTileAsync(userId, mixId, allCandidates, badge, lane, cfg, ct, xmasActive, debug).ConfigureAwait(false);
+            var tile = await BuildMixSummaryTileAsync(userId, mixId, allCandidates, badge, lane, cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
             if (tile is null) continue;
 
             var trackSet = new HashSet<string>(tile.TrackIds);
@@ -551,11 +552,13 @@ public sealed class RecommendationEngine
         }
 
         // 4. Direct adult anchors (max 1 tile per primaryArtistId)
+        var refreshSeed = refresh ? Environment.TickCount : 0;
         var anchorPool = activePool
             .Where(c => normMood is null or "kids" or "christmas" || tiles.Any(t => t.TrackIds.Contains(c.Id.ToString("N"))))
             .Where(c => normMood == "kids" ? c.Tags.Contains("kids") : !c.Tags.Contains("kids"))
             .Select(c => (Track: c, Score: (0.40 * c.Affinity) + (0.25 * c.Recency) + (0.20 * c.Context)
-                + RecentHalloweenPlay(c) - (0.15 * FatiguePenalty(c.Id.ToString("N")))))
+                + RecentHalloweenPlay(c) - (0.15 * FatiguePenalty(c.Id.ToString("N")))
+                + (refresh ? (((uint)HashCode.Combine(refreshSeed, c.Id) % 100) / 1000.0) : 0.0)))
             .OrderByDescending(x => x.Score)
             .ToList();
 
@@ -1258,9 +1261,10 @@ public sealed class RecommendationEngine
         PluginConfiguration cfg,
         CancellationToken ct,
         bool xmasActive,
-        bool debug = false)
+        bool debug = false,
+        bool refresh = false)
     {
-        var mix = await SelectMixAsync(userId, mixId, pool, cfg, false, debug, ct, xmasActive).ConfigureAwait(false);
+        var mix = await SelectMixAsync(userId, mixId, pool, cfg, refresh, debug, ct, xmasActive).ConfigureAwait(false);
         if (mix is null) return null;
         var ids = mix.Items.Select(t => t.Id).ToHashSet();
         var byId = pool.Where(t => ids.Contains(t.Id)).ToDictionary(t => t.Id);

@@ -1369,6 +1369,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] string? christmasWindow = null,
         [FromQuery] bool debug = false,
         [FromQuery] int utcOffsetMinutes = 0,
+        [FromQuery] bool refresh = false,
         CancellationToken cancellationToken = default)
     {
         if (!TryGetUserId(out var userId))
@@ -1377,7 +1378,7 @@ public class JanthinaController : ControllerBase
         }
 
         var response = await _recommendations
-            .BuildSpeedDialAsync(userId, mood, kidsQuota, christmasWindow, debug, cancellationToken, utcOffsetMinutes)
+            .BuildSpeedDialAsync(userId, mood, kidsQuota, christmasWindow, debug, cancellationToken, utcOffsetMinutes, refresh)
             .ConfigureAwait(false);
         return Ok(response);
     }
