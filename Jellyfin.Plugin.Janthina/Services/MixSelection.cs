@@ -25,7 +25,7 @@ internal static class MixSelection
     // the overall ranking if the preferred slice runs out or conflicts with spacing.
     internal static List<Ranked> Pick(List<Ranked> ranked, bool mood, bool supermix)
     {
-        var target = Math.Min(25, ranked.Count);
+        var target = Math.Min(50, ranked.Count);
         if (target < 10) return [];
         var discovery = (int)Math.Round(target * 0.15, MidpointRounding.AwayFromZero);
         var favorites = (int)Math.Round(target * 0.35);

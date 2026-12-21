@@ -345,7 +345,7 @@ public sealed class RecommendationEngine
     /// </summary>
     public static (List<TrackCandidate> Selected, int RelaxedSpacing, bool RelaxedBleed) SelectWithColdStartFloor(
         IReadOnlyList<(TrackCandidate Track, double Score, string Slice)> ranked,
-        int targetCount = 25,
+        int targetCount = 50,
         int minTracks = 10,
         double maxCrossHouseholdBleedRatio = 0.15)
     {
@@ -708,7 +708,7 @@ public sealed class RecommendationEngine
     }
 
     // A card and playback share one selection. Keep its explanation separate from the public response.
-    private const int MixVersion = 3;
+    private const int MixVersion = 4;
     private sealed record MixSnapshot(RecommendationMixResponse Mix, MixDebugReportDto Report, bool ChristmasActive, int Version);
     private readonly IReadOnlyList<Guid>? _moodHits;
 
@@ -912,7 +912,7 @@ public sealed class RecommendationEngine
         foreach (var row in ranked)
         {
             if (dropped.Count >= 40) break;
-            if (!selectedIds.Contains(row.Track.Id)) Drop(row.Track, picks.Count < 25 ? "Artist spacing" : "Outside final 25");
+            if (!selectedIds.Contains(row.Track.Id)) Drop(row.Track, picks.Count < 50 ? "Artist spacing" : "Outside final 50");
         }
 
         sw.Stop();
@@ -920,9 +920,9 @@ public sealed class RecommendationEngine
             .Select(t => t.Artist)
             .Where(a => !string.IsNullOrWhiteSpace(a))
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(3)
+            .Take(5)
             .ToList();
-        var subtitle = featuredArtists.Count > 0 ? $"Featuring {string.Join(", ", featuredArtists)}" : "Personalized mix";
+        var subtitle = featuredArtists.Count > 0 ? string.Join(", ", featuredArtists) : "Personalized mix";
 
         var response = new RecommendationMixResponse
         {
@@ -1277,7 +1277,7 @@ public sealed class RecommendationEngine
         var featured = tracks.Select(t => t.Artist)
             .Where(a => !string.IsNullOrWhiteSpace(a))
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(3)
+            .Take(5)
             .ToList();
         return new SpeedDialTileDto
         {
@@ -1285,7 +1285,7 @@ public sealed class RecommendationEngine
             TileType = "mix",
             MixId = mixId,
             Title = title,
-            Subtitle = featured.Count > 0 ? $"Featuring {string.Join(", ", featured)}" : "Personalized mix",
+            Subtitle = featured.Count > 0 ? string.Join(", ", featured) : "Personalized mix",
             Badge = badge,
             Lane = lane,
             Tags = tracks.SelectMany(t => t.Tags).Distinct().ToList(),

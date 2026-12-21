@@ -196,6 +196,18 @@ public sealed class RecommendationPathTests : IDisposable
     }
 
     [Fact]
+    public async Task MixesReturnUpTo50TracksWithoutFeaturingPrefix()
+    {
+        _tracks.AddRange(Enumerable.Range(12, 50).Select(i => new Track(
+            Guid.NewGuid(), $"Song {i}", $"Artist {i}", $"artist-{i}", "Album", Guid.NewGuid(), Guid.NewGuid(),
+            null, DateTime.UtcNow, [], ["adult"], 2, false, DateTime.UtcNow, 0, 0)));
+        var mix = await _engine.BuildMixAsync(_user, "supermix", false, false);
+        Assert.NotNull(mix);
+        Assert.Equal(50, mix!.Items.Count);
+        Assert.DoesNotContain("Featuring", mix.Subtitle, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task CurrentLaneAndMinimumAreCheckedBeforeReusingACard()
     {
         var first = await _engine.BuildMixAsync(_user, "supermix", false, false);

@@ -67,12 +67,12 @@ public sealed class MixRecipeTests : IDisposable
     {
         PopulateLibrary();
         var discover = await _engine.BuildMixAsync(_user, "discover", false, true);
-        Assert.Equal(25, discover!.Items.Count);
-        Assert.All(discover.Items, item => Assert.StartsWith("Song 5", item.Title));
+        Assert.Equal(50, discover!.Items.Count);
+        Assert.All(discover.Items.Take(26), item => Assert.StartsWith("Song 5", item.Title));
         Assert.Equal("jellyfin", discover.Source);
         var deep = await _engine.BuildMixAsync(_user, "deep-cuts", false, true);
         Assert.Equal(26, deep!.Debug!.FilteredCount);
-        Assert.Empty(deep.Items.Select(t => t.Id).Intersect(discover.Items.Select(t => t.Id)));
+        Assert.Empty(deep.Items.Select(t => t.Id).Intersect(discover.Items.Take(26).Select(t => t.Id)));
         _pool.RemoveAll(t => t.Id == Song(101).Id);
         Assert.DoesNotContain((await _engine.BuildMixAsync(_user, "deep-cuts", false, true))!.Items,
             i => i.Id == Song(1).Id);
@@ -83,13 +83,13 @@ public sealed class MixRecipeTests : IDisposable
     {
         PopulateLibrary();
         var repeat = await _engine.BuildMixAsync(_user, "on-repeat", false, true);
-        Assert.All(repeat!.Items, item => Assert.StartsWith("Song 4", item.Title));
+        Assert.All(repeat!.Items.Take(26), item => Assert.StartsWith("Song 4", item.Title));
         var mix = await _engine.BuildMixAsync(_user, "supermix", false, true);
         Assert.Contains(mix!.Items, item => item.Title.StartsWith("Song 3"));
         Assert.Contains(mix.Items, item => item.Title.StartsWith("Song 4"));
-        Assert.Equal(4, mix.Debug!.IncludedTracks.Count(item => item.Slice == "Rediscovery"));
-        Assert.Equal(9, mix.Debug.IncludedTracks.Count(item => item.Slice == "Favorites"));
-        Assert.Equal(12, mix.Debug.IncludedTracks.Count(item => item.Slice == "Recent"));
+        Assert.Equal(8, mix.Debug!.IncludedTracks.Count(item => item.Slice == "Rediscovery"));
+        Assert.Equal(18, mix.Debug.IncludedTracks.Count(item => item.Slice == "Favorites"));
+        Assert.Equal(24, mix.Debug.IncludedTracks.Count(item => item.Slice == "Recent"));
         _pool.Reverse();
         Assert.Equal(mix.Items.Select(i => i.Id),
             (await _engine.BuildMixAsync(_user, "supermix", false, true))!.Items.Select(i => i.Id));
@@ -110,14 +110,14 @@ public sealed class MixRecipeTests : IDisposable
         Assert.True(debug!.FromCache);
         var tracks = debug.Debug!.IncludedTracks;
         Assert.Equal(played.Items.Select(t => t.Id.ToString("N")), tracks.Select(t => t.ItemId));
-        Assert.Equal(21, tracks.Count(t => t.Slice == "Core"));
-        Assert.Equal(4, tracks.Count(t => t.Slice == "Discovery"));
+        Assert.Equal(30, tracks.Count(t => t.Slice == "Core"));
+        Assert.Equal(10, tracks.Count(t => t.Slice == "Discovery"));
         Assert.Equal("audiomuse+jellyfin", debug.Source);
         Assert.Equal(0.9, tracks.First().Score);
         for (var i = 0; i < _pool.Count; i++) _pool[i] = _pool[i] with { Plays = 0, Affinity = 0 };
         var other = await engine.BuildMixAsync(Guid.NewGuid(), "chill", false, true);
         Assert.False(other!.FromCache);
-        Assert.Equal(25, other.Items.Count);
+        Assert.Equal(40, other.Items.Count);
         Assert.All(other.Debug!.IncludedTracks, t => Assert.Equal("Discovery", t.Slice));
     }
 
@@ -136,7 +136,7 @@ public sealed class MixRecipeTests : IDisposable
         var report = rebuilt.Debug!;
         Assert.Equal(90, report.FetchedCount);
         Assert.Equal(30, report.FilteredCount);
-        Assert.Equal(25, report.SelectedCount);
+        Assert.Equal(30, report.SelectedCount);
         Assert.InRange(report.DroppedCandidates.Count, 1, 40);
         Assert.Contains(report.DroppedCandidates, t => t.Reason.Contains("plays"));
         Assert.DoesNotContain(report.DroppedCandidates, d => report.IncludedTracks.Any(i => i.ItemId == d.ItemId));
