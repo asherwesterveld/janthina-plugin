@@ -1066,6 +1066,7 @@ public sealed class RecommendationEngine
         var user = _userManager.GetUserById(userId);
         if (user is null) return [];
 
+        var otherUsers = _userManager.GetUsers().Where(u => u.Id != userId).ToList();
         var earlySkips = await _store.GetEarlySkipCountsAsync(userId).ConfigureAwait(false);
         var query = new InternalItemsQuery(user)
         {
@@ -1118,6 +1119,15 @@ public sealed class RecommendationEngine
             var artist = names.FirstOrDefault() ?? string.Empty;
             var artistId = names.Count == 0 ? null : ResolveArtist(artist)?.Id;
 
+            var otherPlays = 0.0;
+            if (plays == 0 && otherUsers.Count > 0)
+            {
+                foreach (var other in otherUsers)
+                {
+                    otherPlays += _userDataManager.GetUserData(other, audio)?.PlayCount ?? 0;
+                }
+            }
+
             list.Add(new TrackCandidate(
                 Id: audio.Id,
                 Title: audio.Name ?? string.Empty,
@@ -1134,7 +1144,7 @@ public sealed class RecommendationEngine
                 IsFavorite: isFav,
                 LastPlayedUtc: lastPlayed,
                 EarlySkips: skipCount,
-                HouseholdOtherUserPlays: 0,
+                HouseholdOtherUserPlays: otherPlays,
                 Recency: recency,
                 Context: Math.Clamp(context, 0.0, 1.0),
                 ArtistIds: credits.Select(a => a.Id).Distinct().ToArray()));
