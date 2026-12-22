@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using Jellyfin.Data.Enums;
@@ -45,6 +46,9 @@ public sealed class RecommendationEngine
         double Recency = 0.0,
         double Context = 0.0,
         Guid[]? ArtistIds = null);
+
+    private static readonly ConcurrentDictionary<string, SpeedDialResponse> _nextSpeedDialCache = new();
+    private static readonly ConcurrentDictionary<string, byte> _prewarmInFlight = new();
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -436,6 +440,59 @@ public sealed class RecommendationEngine
         var normMood = string.IsNullOrWhiteSpace(mood) ? null : mood.Trim().ToLowerInvariant();
         var cacheKey = $"speeddial:{userId:N}:{normMood ?? "all"}:{kidsQuota}:{(xmasActive ? 1 : 0)}";
 
+        void TriggerNextPrewarm()
+        {
+            if (debug || _nextSpeedDialCache.ContainsKey(cacheKey) || !_prewarmInFlight.TryAdd(cacheKey, 0))
+            {
+                return;
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var next = await BuildSpeedDialCoreAsync(
+                        userId, normMood, kidsQuota, xmasActive, debug: false, refresh: true, CancellationToken.None, cacheKey).ConfigureAwait(false);
+                    _nextSpeedDialCache[cacheKey] = next;
+                }
+                catch
+                {
+                    // Best-effort background prewarm
+                }
+                finally
+                {
+                    _prewarmInFlight.TryRemove(cacheKey, out _);
+                }
+            });
+        }
+
+        if (!debug && refresh && _nextSpeedDialCache.TryRemove(cacheKey, out var nextReady))
+        {
+            TriggerNextPrewarm();
+            return nextReady;
+        }
+
+        var response = await BuildSpeedDialCoreAsync(
+            userId, normMood, kidsQuota, xmasActive, debug, refresh, ct, cacheKey).ConfigureAwait(false);
+        if (!debug && refresh)
+        {
+            TriggerNextPrewarm();
+        }
+        return response;
+    }
+
+    private async Task<SpeedDialResponse> BuildSpeedDialCoreAsync(
+        Guid userId,
+        string? normMood,
+        int kidsQuota,
+        bool xmasActive,
+        bool debug,
+        bool refresh,
+        CancellationToken ct,
+        string cacheKey)
+    {
+        var sw = Stopwatch.StartNew();
+        var now = DateTime.UtcNow;
+        var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var allCandidates = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
 
         var impressions = await _store.GetRecentImpressionsAsync(userId, JanthinaStore.NowMs() - 24L * 3600 * 1000).ConfigureAwait(false);
@@ -1001,6 +1058,7 @@ public sealed class RecommendationEngine
         CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
+        var now = DateTime.UtcNow;
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var allCandidates = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
 

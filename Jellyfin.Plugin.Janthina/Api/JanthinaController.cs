@@ -21,7 +21,7 @@ namespace Jellyfin.Plugin.Janthina.Api;
 public class JanthinaController : ControllerBase
 {
     private static readonly ConcurrentDictionary<Guid, (DateTime ExpiresUtc, List<MixCardDto> Cards)> MixCatalogCache = new();
-    private static readonly TimeSpan MixCatalogTtl = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan MixCatalogTtl = TimeSpan.FromMinutes(30);
 
     private readonly JanthinaStore _store;
     private readonly ILibraryManager _libraryManager;
