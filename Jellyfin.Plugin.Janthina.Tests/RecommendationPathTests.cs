@@ -103,7 +103,8 @@ public sealed class RecommendationPathTests : IDisposable
         _tracks[0] = _tracks[0] with { Tags = ["christmas"] };
         var otherMonth = DateTime.UtcNow.Month == 1 ? "0201-0228" : "0101-0131";
         var warm = await _engine.BuildMixAsync(_user, "supermix", false, false, christmasWindow: "0101-1231");
-        Assert.Contains(warm!.Items, t => t.Id == _tracks[0].Id);
+        Assert.DoesNotContain(warm!.Items, t => t.Id == _tracks[0].Id);
+        Assert.Null(await _engine.BuildMixAsync(_user, "christmas", false, false, christmasWindow: otherMonth));
         var home = await _engine.BuildSpeedDialAsync(_user, null, null, otherMonth, false);
         var played = await _engine.BuildMixAsync(_user, "supermix", false, false, christmasWindow: otherMonth);
         Assert.True(played!.FromCache);

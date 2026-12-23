@@ -799,7 +799,8 @@ public sealed class RecommendationEngine
         {
             if (isKidsMix != c.Tags.Contains("kids")) return $"Outside {lane} lane";
             if (isXmasMix && !c.Tags.Contains("christmas")) return "Christmas tag required";
-            if (!isXmasMix && c.Tags.Contains("christmas") && !xmasActive) return "Christmas outside window";
+            if (!isXmasMix && c.Tags.Contains("christmas"))
+                return xmasActive ? "Christmas reserved for holiday mix" : "Christmas outside window";
             if (!isKidsMix && !isXmasMix && key != "focus" && c.Tags.Contains("soundtrack")) return "Soundtrack";
             return null;
         }
