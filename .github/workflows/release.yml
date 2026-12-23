@@ -1,0 +1,73 @@
+name: Release Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Test
+        run: dotnet test -c Release
+
+      - name: Build
+        run: dotnet build -c Release --no-restore
+
+      - name: Package plugin ZIP & manifest entry
+        id: pkg
+        run: |
+          VERSION=$(grep '^version:' build.yaml | head -n1 | sed 's/version: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]')
+          TARGET_ABI=$(grep '^targetAbi:' build.yaml | head -n1 | sed 's/targetAbi: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]')
+          ZIP_NAME="Janthina_${VERSION}.zip"
+          mkdir -p dist
+          cp Jellyfin.Plugin.Janthina/bin/Release/net10.0/Jellyfin.Plugin.Janthina.dll dist/
+          cp build.yaml dist/
+          (cd dist && zip -r "../${ZIP_NAME}" .)
+          CHECKSUM=$(md5sum "${ZIP_NAME}" | awk '{print $1}')
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat > manifest-entry.json <<EOF
+          {
+            "version": "${VERSION}",
+            "changelog": "See GitHub release notes for details.",
+            "targetAbi": "${TARGET_ABI}",
+            "sourceUrl": "https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}/${ZIP_NAME}",
+            "checksum": "${CHECKSUM}",
+            "timestamp": "${TIMESTAMP}"
+          }
+          EOF
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janthina-plugin-${{ steps.pkg.outputs.version }}
+          path: |
+            ${{ steps.pkg.outputs.zip_name }}
+            manifest-entry.json
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ steps.pkg.outputs.zip_name }}
+            manifest-entry.json
+          generate_release_notes: true

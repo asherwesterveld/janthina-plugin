@@ -22,6 +22,7 @@
           DOTNET_CLI_TELEMETRY_OPTOUT = "1";
           buildInputs = [
             pkgs.dotnet-sdk_10
+            pkgs.just
           ];
         };
       }
