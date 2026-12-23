@@ -621,7 +621,7 @@ public sealed class RecommendationEngine
 
         foreach (var (track, score) in anchorPool)
         {
-            if (tiles.Count >= 27) break;
+            if (tiles.Count >= 45) break;
             var holidayAnchor = normMood is null && track.Tags.Contains("christmas");
             if (holidayAnchor && holidaySlots == 0) continue;
             var artistKey = track.PrimaryArtistId ?? track.Artist;

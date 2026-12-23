@@ -186,13 +186,13 @@ public sealed class RecommendationPathTests : IDisposable
     }
 
     [Fact]
-    public async Task SpeedDialAllowsUpTo27Tiles()
+    public async Task SpeedDialAllowsUpTo45Tiles()
     {
-        _tracks.AddRange(Enumerable.Range(12, 24).Select(i => new Track(
+        _tracks.AddRange(Enumerable.Range(12, 42).Select(i => new Track(
             Guid.NewGuid(), $"Song {i}", $"Artist {i}", $"artist-{i}", "Album", Guid.NewGuid(), Guid.NewGuid(),
             null, DateTime.UtcNow, [], ["adult"], 2, false, DateTime.UtcNow, 0, 0)));
         var dial = await _engine.BuildSpeedDialAsync(_user, null, 0, null, false);
-        Assert.Equal(27, dial.Tiles.Count);
+        Assert.Equal(45, dial.Tiles.Count);
     }
 
     [Fact]
