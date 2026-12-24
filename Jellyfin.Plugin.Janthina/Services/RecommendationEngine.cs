@@ -157,11 +157,30 @@ public sealed class RecommendationEngine
         string[]? halloweenGenres = null,
         string[]? soundtrackGenres = null,
         string[]? kidsLibraryIds = null,
-        string[]? holidayLibraryIds = null)
+        string[]? holidayLibraryIds = null,
+        IEnumerable<string>? artistTags = null)
     {
         var tags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Tier 4: Inherited Artist/Album tags
+        // Tier 4a: Artist-level inheritance — explicit `janthina:*` tags only
+        // (ignores bare provider style tags like TheAudioDB "christmas"/"soundtrack").
+        if (artistTags is not null)
+        {
+            foreach (var t in artistTags)
+            {
+                if (!string.IsNullOrWhiteSpace(t))
+                {
+                    var label = t.Trim().ToLowerInvariant();
+                    if (label.StartsWith("janthina:", StringComparison.Ordinal))
+                    {
+                        label = label[9..].Trim();
+                        if (label is "kids" or "christmas" or "halloween" or "soundtrack") tags.Add(label);
+                    }
+                }
+            }
+        }
+
+        // Tier 4b: Album-level / general inherited tags (allows bare labels for release-level curation)
         if (inheritedTags is not null)
         {
             foreach (var t in inheritedTags)
@@ -191,7 +210,7 @@ public sealed class RecommendationEngine
 
         // Tier 2: Genre mapping
         var effKidsGenres = kidsGenres ?? ["Kids", "Children's", "Lullaby", "Disney", "Family"];
-        var effXmasGenres = christmasGenres ?? ["Christmas", "Holiday", "Xmas"];
+        var effXmasGenres = christmasGenres ?? ["Christmas", "Christmas Music", "Holiday", "Holiday Music", "Xmas"];
         var effHalloGenres = halloweenGenres ?? ["Halloween"];
         var effOstGenres = soundtrackGenres ?? ["Soundtrack", "Score", "Video Game", "Musical"];
 
@@ -1241,20 +1260,23 @@ public sealed class RecommendationEngine
             var names = (audio.Artists ?? []).Concat(audio.AlbumArtists ?? [])
                 .Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var credits = names.Select(ResolveArtist).OfType<MusicArtist>().ToList();
-            var inherited = credits.SelectMany(a => a.Tags ?? []).Concat(album?.Tags ?? [])
+            var artistTags = credits.SelectMany(a => a.Tags ?? [])
                 .Where(t => !string.IsNullOrWhiteSpace(t))
-                .Select(t => t.StartsWith("janthina:", StringComparison.OrdinalIgnoreCase) ? t[9..] : t)
+                .ToList();
+            var albumInherited = (album?.Tags ?? [])
+                .Where(t => !string.IsNullOrWhiteSpace(t))
                 .ToList();
             if (cfg.KidsLibraryIds.Length > 0 || cfg.HolidayLibraryIds.Length > 0)
             {
                 foreach (var library in _libraryManager.GetCollectionFolders(audio))
                 {
-                    if (cfg.KidsLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) inherited.Add("kids");
-                    if (cfg.HolidayLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) inherited.Add("christmas");
+                    if (cfg.KidsLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) albumInherited.Add("kids");
+                    if (cfg.HolidayLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) albumInherited.Add("christmas");
                 }
             }
-            var tags = ResolveTags(audio.Tags, audio.Genres, null, inherited,
-                cfg.KidsGenres, cfg.ChristmasGenres, cfg.HalloweenGenres, cfg.SoundtrackGenres);
+            var tags = ResolveTags(audio.Tags, audio.Genres, null, albumInherited,
+                cfg.KidsGenres, cfg.ChristmasGenres, cfg.HalloweenGenres, cfg.SoundtrackGenres,
+                artistTags: artistTags);
             var recency = ComputeRecencyScore(now, lastPlayed);
             var context = ComputeDayOfYearBoost(now, lastPlayed) + (isHalloweenBoost && tags.Contains("halloween") ? 0.15 : 0.0);
             var skipCount = earlySkips.GetValueOrDefault(audio.Id.ToString("N"), 0);

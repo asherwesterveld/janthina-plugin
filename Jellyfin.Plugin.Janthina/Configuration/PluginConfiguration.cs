@@ -28,7 +28,7 @@ public class PluginConfiguration : BasePluginConfiguration
     // Sprint 6: Multi-label tag resolution & defaults
     public string[] KidsGenres { get; set; } = ["Kids", "Children's", "Lullaby", "Disney", "Family"];
 
-    public string[] ChristmasGenres { get; set; } = ["Christmas", "Holiday", "Xmas"];
+    public string[] ChristmasGenres { get; set; } = ["Christmas", "Christmas Music", "Holiday", "Holiday Music", "Xmas"];
 
     public string[] HalloweenGenres { get; set; } = ["Halloween"];
 

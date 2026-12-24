@@ -16,6 +16,72 @@ public class RecommendationEngineTests
     }
 
     [Fact]
+    public void ArtistBareChristmasTag_DoesNotLeakIntoChristmasOrExcludeRegularTracks()
+    {
+        var tags = RecommendationEngine.ResolveTags(
+            itemTags: null,
+            itemGenres: ["Pop", "Disco"],
+            libraryId: null,
+            inheritedTags: null,
+            artistTags: ["christmas", "soul", "pop"]);
+        Assert.DoesNotContain("christmas", tags);
+        Assert.Contains("adult", tags);
+    }
+
+    [Fact]
+    public void ArtistExplicitJanthinaChristmasTag_IsInherited()
+    {
+        var tags = RecommendationEngine.ResolveTags(
+            itemTags: null,
+            itemGenres: ["Pop"],
+            libraryId: null,
+            inheritedTags: null,
+            artistTags: ["janthina:christmas"]);
+        Assert.Contains("christmas", tags);
+    }
+
+    [Fact]
+    public void AlbumBareChristmasTag_IsInheritedUnderSplitPolicy()
+    {
+        var tags = RecommendationEngine.ResolveTags(
+            itemTags: null,
+            itemGenres: ["Christmas Music"],
+            libraryId: null,
+            inheritedTags: ["christmas"],
+            artistTags: null);
+        Assert.Contains("christmas", tags);
+    }
+
+    [Fact]
+    public void ArtistBareSoundtrackTag_DoesNotExcludeComposerTracks()
+    {
+        var tags = RecommendationEngine.ResolveTags(
+            itemTags: null,
+            itemGenres: ["Classical"],
+            libraryId: null,
+            inheritedTags: null,
+            artistTags: ["soundtrack"]);
+        Assert.DoesNotContain("soundtrack", tags);
+        Assert.Contains("adult", tags);
+    }
+
+    [Theory]
+    [InlineData("Christmas")]
+    [InlineData("Christmas Music")]
+    [InlineData("Holiday")]
+    [InlineData("Holiday Music")]
+    [InlineData("Xmas")]
+    public void ChristmasGenreExactMatches_TagChristmas(string genre)
+    {
+        var tags = RecommendationEngine.ResolveTags(
+            itemTags: null,
+            itemGenres: [genre],
+            libraryId: null,
+            inheritedTags: null);
+        Assert.Contains("christmas", tags);
+    }
+
+    [Fact]
     public void ResolveTags_RespectsMultiLabelAndPrecedence()
     {
         // Crossover Kids + Christmas
