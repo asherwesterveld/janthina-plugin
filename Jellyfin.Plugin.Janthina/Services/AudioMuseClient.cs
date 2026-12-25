@@ -11,15 +11,22 @@ namespace Jellyfin.Plugin.Janthina.Services;
 public sealed class AudioMuseClient : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private readonly ILogger<AudioMuseClient> _logger;
 
-    public AudioMuseClient(ILogger<AudioMuseClient> logger)
+    public AudioMuseClient(ILogger<AudioMuseClient> logger, IHttpClientFactory? httpClientFactory = null)
     {
         _logger = logger;
-        _http = new HttpClient
+        if (httpClientFactory is not null)
         {
-            Timeout = TimeSpan.FromSeconds(8)
-        };
+            _http = httpClientFactory.CreateClient("Janthina");
+            _ownsHttp = false;
+        }
+        else
+        {
+            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            _ownsHttp = true;
+        }
     }
 
     public async Task<IReadOnlyList<Guid>> GetSimilarTrackIdsAsync(
@@ -195,6 +202,9 @@ public sealed class AudioMuseClient : IDisposable
 
     public void Dispose()
     {
-        _http.Dispose();
+        if (_ownsHttp)
+        {
+            _http.Dispose();
+        }
     }
 }
