@@ -1,0 +1,13 @@
+{
+  "pluginName": "Janthina",
+  "version": "0.1.8",
+  "apiVersion": 1,
+  "serverTimeMs": 1735084800000,
+  "features": {
+    "podcastSync": true,
+    "smartMixes": true,
+    "preferencesSync": true,
+    "mediaRequests": true,
+    "audioMuse": true
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "My Mix",
+  "mixType": "supermix",
+  "source": "hybrid",
+  "generatedAtMs": 1735084800000,
+  "items": [
+    {
+      "id": "11111111-2222-3333-4444-555555555555",
+      "title": "Veridis Quo",
+      "artist": "Daft Punk",
+      "album": "Discovery",
+      "albumId": "aaaaaaaa-bbbb-cccc-dddd-111111111111",
+      "artistId": "bbbbbbbb-cccc-dddd-eeee-111111111111",
+      "runTimeTicks": 3450000000
+    },
+    {
+      "id": "22222222-3333-4444-5555-666666666666",
+      "title": "Dayvan Cowboy",
+      "artist": "Boards of Canada",
+      "album": "The Campfire Headphase",
+      "albumId": "aaaaaaaa-bbbb-cccc-dddd-222222222222",
+      "artistId": null,
+      "runTimeTicks": 3000000000
+    }
+  ]
+}

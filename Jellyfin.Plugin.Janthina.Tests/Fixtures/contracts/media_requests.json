@@ -1,0 +1,49 @@
+{
+  "create": {
+    "title": "Random Access Memories",
+    "artist": "Daft Punk",
+    "album": "Random Access Memories",
+    "kind": "music",
+    "externalId": "mb-album-1234",
+    "sourceUrl": "https://musicbrainz.org/release/1234",
+    "notes": "24-bit FLAC preferred"
+  },
+  "update": {
+    "title": "Random Access Memories (10th Anniversary)",
+    "artist": "Daft Punk",
+    "album": "Random Access Memories",
+    "kind": "music",
+    "notes": "Updated edition request",
+    "status": "fulfilled"
+  },
+  "items": [
+    {
+      "id": "req001a2b3c4d5e6f708192a3b4c5d6e7f8",
+      "title": "Random Access Memories",
+      "artist": "Daft Punk",
+      "album": "Random Access Memories",
+      "kind": "music",
+      "externalId": "mb-album-1234",
+      "sourceUrl": "https://musicbrainz.org/release/1234",
+      "notes": "24-bit FLAC preferred",
+      "username": "alice",
+      "status": "pending",
+      "createdAt": 1735084000000,
+      "updatedAt": 1735084100000
+    },
+    {
+      "id": "req002a2b3c4d5e6f708192a3b4c5d6e7f9",
+      "title": "Project Hail Mary",
+      "artist": "Andy Weir",
+      "album": null,
+      "kind": "audiobook",
+      "externalId": "ol-work-5678",
+      "sourceUrl": "https://openlibrary.org/works/OL5678W",
+      "notes": null,
+      "username": "bob",
+      "status": "fulfilled",
+      "createdAt": 1735080000000,
+      "updatedAt": 1735084500000
+    }
+  ]
+}

@@ -64,6 +64,8 @@ public class JanthinaController : ControllerBase
     private static bool PreferencesSyncEnabled => CurrentConfig?.EnablePreferencesSync ?? true;
     private static bool MediaRequestsEnabled => CurrentConfig?.EnableMediaRequests ?? true;
 
+    private ObjectResult FeatureDisabled(string message) => StatusCode(503, new { error = message });
+
     [HttpGet("capabilities")]
     public ActionResult<CapabilitiesResponse> GetCapabilities()
     {
@@ -143,7 +145,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("requests")]
     public async Task<ActionResult<List<MediaRequestDto>>> GetRequests()
     {
-        if (!MediaRequestsEnabled) return StatusCode(503, new { error = "Media requests are disabled." });
+        if (!MediaRequestsEnabled) return FeatureDisabled("Media requests are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -155,7 +157,7 @@ public class JanthinaController : ControllerBase
     [HttpPost("requests")]
     public async Task<ActionResult<MediaRequestDto>> CreateRequest([FromBody] CreateMediaRequestDto dto)
     {
-        if (!MediaRequestsEnabled) return StatusCode(503, new { error = "Media requests are disabled." });
+        if (!MediaRequestsEnabled) return FeatureDisabled("Media requests are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -177,6 +179,7 @@ public class JanthinaController : ControllerBase
         [FromRoute] string id,
         [FromBody] UpdateMediaRequestDto dto)
     {
+        if (!MediaRequestsEnabled) return FeatureDisabled("Media requests are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -195,6 +198,7 @@ public class JanthinaController : ControllerBase
     [HttpDelete("requests/{id}")]
     public async Task<IActionResult> DeleteRequest([FromRoute] string id)
     {
+        if (!MediaRequestsEnabled) return FeatureDisabled("Media requests are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -214,7 +218,7 @@ public class JanthinaController : ControllerBase
     [Authorize(Policy = "RequiresElevation")]
     public async Task<ActionResult<List<MediaRequestDto>>> SyncRequestsWithSheet()
     {
-        if (!MediaRequestsEnabled) return StatusCode(503, new { error = "Media requests are disabled." });
+        if (!MediaRequestsEnabled) return FeatureDisabled("Media requests are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -316,6 +320,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/catalog")]
     public ActionResult<List<MixCardDto>> GetMixCatalog([FromQuery] bool refresh = false)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -638,6 +643,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/christmas")]
     public async Task<ActionResult<SmartMixResponse>> GetChristmasMix([FromQuery] int limit = 50)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -689,7 +695,12 @@ public class JanthinaController : ControllerBase
             return Unauthorized();
         }
 
-        await _store.SetDislikedTrackAsync(userId, itemId, disliked: true).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(itemId) || !Guid.TryParse(itemId, out var parsedId) || parsedId == Guid.Empty)
+        {
+            return BadRequest(new { error = "itemId must be a valid non-empty GUID." });
+        }
+
+        await _store.SetDislikedTrackAsync(userId, parsedId.ToString("N"), disliked: true).ConfigureAwait(false);
         return NoContent();
     }
 
@@ -701,13 +712,19 @@ public class JanthinaController : ControllerBase
             return Unauthorized();
         }
 
-        await _store.SetDislikedTrackAsync(userId, itemId, disliked: false).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(itemId) || !Guid.TryParse(itemId, out var parsedId) || parsedId == Guid.Empty)
+        {
+            return BadRequest(new { error = "itemId must be a valid non-empty GUID." });
+        }
+
+        await _store.SetDislikedTrackAsync(userId, parsedId.ToString("N"), disliked: false).ConfigureAwait(false);
         return NoContent();
     }
 
     [HttpGet("mixes/supermix")]
     public async Task<ActionResult<SmartMixResponse>> GetSupermix([FromQuery] int limit = 50)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -762,6 +779,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/forgotten-favorites")]
     public async Task<ActionResult<SmartMixResponse>> GetForgottenFavorites([FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -817,6 +835,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/on-repeat")]
     public async Task<ActionResult<SmartMixResponse>> GetOnRepeat([FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -875,6 +894,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/recently-discovered")]
     public async Task<ActionResult<SmartMixResponse>> GetRecentlyDiscovered([FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -918,6 +938,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/explore")]
     public async Task<ActionResult<SmartMixResponse>> GetExploreMix([FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1013,6 +1034,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] Guid artistId,
         [FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1089,6 +1111,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] string genre,
         [FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1132,9 +1155,15 @@ public class JanthinaController : ControllerBase
         [FromQuery] int decade,
         [FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
+        }
+
+        if (decade < 1800 || decade > 2999)
+        {
+            return BadRequest(new { error = "Decade must be between 1800 and 2999." });
         }
 
         var user = _userManager.GetUserById(userId);
@@ -1171,6 +1200,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] Guid seedItemId,
         [FromQuery] int limit = 40)
     {
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1395,7 +1425,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] bool refresh = false,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1413,7 +1443,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1434,7 +1464,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1457,7 +1487,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] bool debug = false,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
+        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();

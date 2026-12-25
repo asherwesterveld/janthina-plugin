@@ -1,0 +1,16 @@
+{
+  "events": [
+    {
+      "eventType": "early_skip",
+      "itemId": "11111111222233334444555555555555",
+      "payloadJson": "{\"elapsedSeconds\":12,\"durationSeconds\":240}",
+      "createdAt": 1735084800000
+    },
+    {
+      "eventType": "speed_dial_impression",
+      "itemId": "supermix",
+      "payloadJson": null,
+      "createdAt": 1735084805000
+    }
+  ]
+}

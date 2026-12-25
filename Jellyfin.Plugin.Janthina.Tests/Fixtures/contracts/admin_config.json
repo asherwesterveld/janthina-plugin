@@ -1,0 +1,37 @@
+{
+  "enablePodcastSync": true,
+  "enableSmartMixes": true,
+  "enablePreferencesSync": false,
+  "enableMediaRequests": true,
+  "audioMuseBaseUrl": "https://audiomuse.example.com",
+  "hasAudioMuseToken": true,
+  "tombstoneRetentionDays": 60,
+  "kidsGenres": [
+    "Kids",
+    "Children's",
+    "Lullaby"
+  ],
+  "christmasGenres": [
+    "Christmas",
+    "Holiday"
+  ],
+  "halloweenGenres": [
+    "Halloween",
+    "Spooky"
+  ],
+  "soundtrackGenres": [
+    "Soundtrack",
+    "Score"
+  ],
+  "kidsLibraryIds": [
+    "lib-kids-01"
+  ],
+  "holidayLibraryIds": [
+    "lib-holiday-01"
+  ],
+  "defaultKidsSpeedDialQuota": 3,
+  "defaultChristmasStartMonth": 11,
+  "defaultChristmasStartDay": 20,
+  "defaultChristmasEndMonth": 1,
+  "defaultChristmasEndDay": 6
+}

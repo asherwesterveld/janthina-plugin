@@ -22,4 +22,8 @@
     <ProjectReference Include="..\Jellyfin.Plugin.Janthina\Jellyfin.Plugin.Janthina.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="Fixtures\contracts\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

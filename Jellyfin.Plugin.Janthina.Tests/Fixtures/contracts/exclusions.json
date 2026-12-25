@@ -1,0 +1,26 @@
+{
+  "addRequest": {
+    "itemKind": "album"
+  },
+  "addResponse": {
+    "itemId": "aaaaaaaa111122223333444444444444",
+    "itemKind": "album",
+    "excluded": true
+  },
+  "response": {
+    "items": [
+      {
+        "itemKind": "artist",
+        "itemId": "bbbbbbbb111122223333444444444444"
+      },
+      {
+        "itemKind": "album",
+        "itemId": "aaaaaaaa111122223333444444444444"
+      }
+    ],
+    "itemIds": [
+      "bbbbbbbb111122223333444444444444",
+      "aaaaaaaa111122223333444444444444"
+    ]
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "radioRequest": {
+    "seedItemId": "11111111-2222-3333-4444-555555555555",
+    "recentCompletedIds": [
+      "22222222-3333-4444-5555-666666666666"
+    ],
+    "earlySkippedIds": [
+      "99999999-8888-7777-6666-555555555555"
+    ],
+    "limit": 25
+  },
+  "recommendationMix": {
+    "mixId": "chill",
+    "name": "Chill Mix",
+    "subtitle": "Relaxed & atmospheric picks",
+    "lane": "adult",
+    "badge": "MOOD",
+    "source": "audiomuse+jellyfin",
+    "fromCache": false,
+    "generatedAtMs": 1735084800000,
+    "items": [
+      {
+        "id": "11111111-2222-3333-4444-555555555555",
+        "title": "Veridis Quo",
+        "artist": "Daft Punk",
+        "album": "Discovery",
+        "albumId": "aaaaaaaa-bbbb-cccc-dddd-111111111111",
+        "artistId": "bbbbbbbb-cccc-dddd-eeee-111111111111",
+        "runTimeTicks": 3450000000
+      }
+    ],
+    "debug": {
+      "recipe": "Chill",
+      "lane": "adult",
+      "activeTags": [
+        "adult"
+      ],
+      "audioMuseQuery": "chill relaxed mellow atmospheric calm music",
+      "generationTimeMs": 35,
+      "fetchedCount": 150,
+      "filteredCount": 60,
+      "selectedCount": 1,
+      "includedTracks": [
+        {
+          "itemId": "11111111222233334444555555555555",
+          "title": "Veridis Quo",
+          "artist": "Daft Punk",
+          "score": 0.92,
+          "clapSim": 0.89,
+          "affinity": 0.94,
+          "recency": 0.7,
+          "context": 0.5,
+          "slice": "Core"
+        }
+      ],
+      "droppedCandidates": []
+    }
+  }
+}

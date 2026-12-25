@@ -1,0 +1,42 @@
+{
+  "cursorVersion": 2,
+  "sinceMs": 42,
+  "subscriptions": [
+    {
+      "feedUrl": "https://feeds.example.com/tech-talk.xml",
+      "title": "Tech Talk Weekly",
+      "author": "Jane Host",
+      "artworkUrl": "https://cdn.example.com/tech-talk.jpg",
+      "description": "Weekly deep dives into systems and audio.",
+      "autoDownload": true,
+      "autoAddToInbox": false,
+      "defaultSpeed": 1.25,
+      "isDeleted": false,
+      "updatedAt": 1735084700000
+    },
+    {
+      "feedUrl": "https://feeds.example.com/retired-show.xml",
+      "title": "",
+      "author": "",
+      "artworkUrl": null,
+      "description": null,
+      "autoDownload": false,
+      "autoAddToInbox": true,
+      "defaultSpeed": 1.0,
+      "isDeleted": true,
+      "updatedAt": 1735084750000
+    }
+  ],
+  "episodeStates": [
+    {
+      "episodeId": "pod:https://feeds.example.com/tech-talk.xml:ep-42",
+      "played": true,
+      "inboxState": -1,
+      "positionMs": 0,
+      "playedUpdatedAt": 1735084710000,
+      "inboxUpdatedAt": 1735084720000,
+      "positionUpdatedAt": 1735084710000,
+      "updatedAt": 1735084720000
+    }
+  ]
+}
