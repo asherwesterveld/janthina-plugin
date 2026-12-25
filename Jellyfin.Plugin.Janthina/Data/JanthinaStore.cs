@@ -224,8 +224,53 @@ public sealed class JanthinaStore : IDisposable
                 """;
             cmd.ExecuteNonQuery();
         }
+        cmd.CommandText = "PRAGMA user_version = 2;";
+        cmd.ExecuteNonQuery();
         tx.Commit();
 
+    }
+
+    public int GetSchemaUserVersion()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA user_version;";
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    public async Task<int> RunMaintenanceAsync(int tombstoneRetentionDays = 90)
+    {
+        var days = Math.Clamp(tombstoneRetentionDays, 7, 365);
+        var cutoffMs = DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds();
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            using var conn = OpenConnection();
+            var pruned = 0;
+            foreach (var table in new[] { "podcast_subscriptions", "episode_states", "disliked_tracks", "followed_artists" })
+            {
+                try
+                {
+                    using var del = conn.CreateCommand();
+                    del.CommandText = $"DELETE FROM {table} WHERE is_deleted = 1 AND updated_at < $cutoff;";
+                    del.Parameters.AddWithValue("$cutoff", cutoffMs);
+                    pruned += await del.ExecuteNonQueryAsync().ConfigureAwait(false);
+                }
+                catch (SqliteException)
+                {
+                    // Skip tables without is_deleted/updated_at columns
+                }
+            }
+
+            using var maint = conn.CreateCommand();
+            maint.CommandText = "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);";
+            await maint.ExecuteNonQueryAsync().ConfigureAwait(false);
+            return pruned;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     private static void EnsureColumnExists(

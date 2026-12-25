@@ -346,4 +346,12 @@ public sealed class JanthinaStoreTests : IDisposable
         var noSecretRes = await sheetsClient.PullStatusesAsync("https://bridge.invalid", "");
         Assert.Null(noSecretRes);
     }
+
+    [Fact]
+    public async Task SchemaUserVersionAndMaintenance_WorkCleanly()
+    {
+        Assert.Equal(2, _store.GetSchemaUserVersion());
+        var pruned = await _store.RunMaintenanceAsync(tombstoneRetentionDays: 30);
+        Assert.True(pruned >= 0);
+    }
 }

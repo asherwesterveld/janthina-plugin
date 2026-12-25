@@ -22,6 +22,7 @@ public class JanthinaController : ControllerBase
 {
     private static readonly ConcurrentDictionary<Guid, (DateTime ExpiresUtc, List<MixCardDto> Cards)> MixCatalogCache = new();
     private static readonly TimeSpan MixCatalogTtl = TimeSpan.FromMinutes(30);
+    private static readonly SemaphoreSlim SheetSyncLock = new(1, 1);
 
     private readonly JanthinaStore _store;
     private readonly ILibraryManager _libraryManager;
@@ -53,8 +54,15 @@ public class JanthinaController : ControllerBase
     {
         var raw = User.FindFirstValue("Jellyfin-UserId")
                   ?? User.FindFirstValue(ClaimTypes.NameIdentifier);
-        return Guid.TryParse(raw, out userId);
+        return Guid.TryParse(raw, out userId) && userId != Guid.Empty;
     }
+
+    private static Configuration.PluginConfiguration? CurrentConfig => Plugin.Instance?.Configuration;
+
+    private static bool PodcastSyncEnabled => CurrentConfig?.EnablePodcastSync ?? true;
+    private static bool SmartMixesEnabled => CurrentConfig?.EnableSmartMixes ?? true;
+    private static bool PreferencesSyncEnabled => CurrentConfig?.EnablePreferencesSync ?? true;
+    private static bool MediaRequestsEnabled => CurrentConfig?.EnableMediaRequests ?? true;
 
     [HttpGet("capabilities")]
     public ActionResult<CapabilitiesResponse> GetCapabilities()
@@ -80,6 +88,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("podcasts/sync")]
     public async Task<ActionResult<PodcastSyncResponse>> GetPodcastSync([FromQuery] long since = 0)
     {
+        if (!PodcastSyncEnabled) return StatusCode(503, new { error = "Podcast sync is disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -91,6 +100,7 @@ public class JanthinaController : ControllerBase
     [HttpPost("podcasts/sync/v2")]
     public async Task<ActionResult<PodcastSyncResponse>> PostPodcastSync([FromBody] PodcastSyncRequest request)
     {
+        if (!PodcastSyncEnabled) return StatusCode(503, new { error = "Podcast sync is disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -108,6 +118,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("preferences")]
     public async Task<ActionResult<UserPreferencesDto>> GetPreferences()
     {
+        if (!PreferencesSyncEnabled) return StatusCode(503, new { error = "Preferences sync is disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -120,6 +131,7 @@ public class JanthinaController : ControllerBase
     [HttpPut("preferences")]
     public async Task<ActionResult<UserPreferencesDto>> PutPreferences([FromBody] UserPreferencesDto dto)
     {
+        if (!PreferencesSyncEnabled) return StatusCode(503, new { error = "Preferences sync is disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -131,6 +143,7 @@ public class JanthinaController : ControllerBase
     [HttpGet("requests")]
     public async Task<ActionResult<List<MediaRequestDto>>> GetRequests()
     {
+        if (!MediaRequestsEnabled) return StatusCode(503, new { error = "Media requests are disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -142,14 +155,15 @@ public class JanthinaController : ControllerBase
     [HttpPost("requests")]
     public async Task<ActionResult<MediaRequestDto>> CreateRequest([FromBody] CreateMediaRequestDto dto)
     {
+        if (!MediaRequestsEnabled) return StatusCode(503, new { error = "Media requests are disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
         }
 
-        if (string.IsNullOrWhiteSpace(dto.Title))
+        if (string.IsNullOrWhiteSpace(dto.Title) || dto.Title.Length > 300)
         {
-            return BadRequest("Title is required.");
+            return BadRequest("Title is required and must be 300 characters or fewer.");
         }
 
         var username = _userManager.GetUserById(userId)?.Username;
@@ -200,13 +214,22 @@ public class JanthinaController : ControllerBase
     [Authorize(Policy = "RequiresElevation")]
     public async Task<ActionResult<List<MediaRequestDto>>> SyncRequestsWithSheet()
     {
+        if (!MediaRequestsEnabled) return StatusCode(503, new { error = "Media requests are disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
         }
 
-        await PullAndPushSheetAsync(HttpContext.RequestAborted).ConfigureAwait(false);
-        return Ok(await _store.GetMediaRequestsAsync(userId).ConfigureAwait(false));
+        await SheetSyncLock.WaitAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+        try
+        {
+            await PullAndPushSheetAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+            return Ok(await _store.GetMediaRequestsAsync(userId).ConfigureAwait(false));
+        }
+        finally
+        {
+            SheetSyncLock.Release();
+        }
     }
 
     [HttpGet("admin/requests")]
@@ -1372,6 +1395,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] bool refresh = false,
         CancellationToken cancellationToken = default)
     {
+        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1389,6 +1413,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
+        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1409,6 +1434,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
+        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1431,6 +1457,7 @@ public class JanthinaController : ControllerBase
         [FromQuery] bool debug = false,
         CancellationToken cancellationToken = default)
     {
+        if (!SmartMixesEnabled) return StatusCode(503, new { error = "Smart mixes are disabled." });
         if (!TryGetUserId(out var userId))
         {
             return Unauthorized();
@@ -1515,5 +1542,101 @@ public class JanthinaController : ControllerBase
 
         await _store.SetExcludedAsync(userId, itemId, false, kind).ConfigureAwait(false);
         return Ok(new { itemId = id.ToString("N"), itemKind = kind, excluded = false });
+    }
+
+    // =========================================================================
+    // P6.5: Admin Plugin Configuration API
+    // =========================================================================
+
+    private static object SerializeAdminConfig(Configuration.PluginConfiguration cfg) => new
+    {
+        enablePodcastSync = cfg.EnablePodcastSync,
+        enableSmartMixes = cfg.EnableSmartMixes,
+        enablePreferencesSync = cfg.EnablePreferencesSync,
+        enableMediaRequests = cfg.EnableMediaRequests,
+        audioMuseBaseUrl = cfg.AudioMuseBaseUrl,
+        hasAudioMuseToken = !string.IsNullOrWhiteSpace(cfg.AudioMuseApiToken),
+        tombstoneRetentionDays = cfg.TombstoneRetentionDays,
+        kidsGenres = cfg.KidsGenres,
+        christmasGenres = cfg.ChristmasGenres,
+        halloweenGenres = cfg.HalloweenGenres,
+        soundtrackGenres = cfg.SoundtrackGenres,
+        kidsLibraryIds = cfg.KidsLibraryIds,
+        holidayLibraryIds = cfg.HolidayLibraryIds,
+        defaultKidsSpeedDialQuota = cfg.DefaultKidsSpeedDialQuota,
+        defaultChristmasStartMonth = cfg.DefaultChristmasStartMonth,
+        defaultChristmasStartDay = cfg.DefaultChristmasStartDay,
+        defaultChristmasEndMonth = cfg.DefaultChristmasEndMonth,
+        defaultChristmasEndDay = cfg.DefaultChristmasEndDay
+    };
+
+    private static string[]? SanitizeStringList(System.Text.Json.JsonElement el, int maxItems = 64)
+    {
+        if (el.ValueKind != System.Text.Json.JsonValueKind.Array) return null;
+        return el.EnumerateArray()
+            .Where(x => x.ValueKind == System.Text.Json.JsonValueKind.String)
+            .Select(x => x.GetString()?.Trim() ?? string.Empty)
+            .Where(s => s.Length > 0 && s.Length <= 120)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(maxItems)
+            .ToArray();
+    }
+
+    private static bool IsValidMonthDay(int month, int day) =>
+        month >= 1 && month <= 12 && day >= 1 && day <= DateTime.DaysInMonth(2000, month);
+
+    [HttpGet("admin/config")]
+    [Authorize(Policy = "RequiresElevation")]
+    public ActionResult GetAdminConfig()
+    {
+        if (Plugin.Instance is null) return NotFound();
+        return Ok(SerializeAdminConfig(Plugin.Instance.Configuration));
+    }
+
+    [HttpPost("admin/config")]
+    [Authorize(Policy = "RequiresElevation")]
+    public ActionResult UpdateAdminConfig([FromBody] System.Text.Json.JsonElement body)
+    {
+        if (Plugin.Instance is null) return NotFound();
+        if (body.ValueKind != System.Text.Json.JsonValueKind.Object) return BadRequest();
+
+        var cfg = Plugin.Instance.Configuration;
+        if (body.TryGetProperty("enablePodcastSync", out var p1) && p1.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+            cfg.EnablePodcastSync = p1.GetBoolean();
+        if (body.TryGetProperty("enableSmartMixes", out var p2) && p2.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+            cfg.EnableSmartMixes = p2.GetBoolean();
+        if (body.TryGetProperty("enablePreferencesSync", out var p3) && p3.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+            cfg.EnablePreferencesSync = p3.GetBoolean();
+        if (body.TryGetProperty("enableMediaRequests", out var p4) && p4.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+            cfg.EnableMediaRequests = p4.GetBoolean();
+        if (body.TryGetProperty("audioMuseBaseUrl", out var p5) && p5.ValueKind == System.Text.Json.JsonValueKind.String)
+            cfg.AudioMuseBaseUrl = (p5.GetString() ?? string.Empty).Trim();
+        if (body.TryGetProperty("tombstoneRetentionDays", out var p6) && p6.TryGetInt32(out var retDays))
+            cfg.TombstoneRetentionDays = Math.Clamp(retDays, 7, 365);
+        if (body.TryGetProperty("defaultKidsSpeedDialQuota", out var p7) && p7.TryGetInt32(out var quota))
+            cfg.DefaultKidsSpeedDialQuota = Math.Clamp(quota, 0, 4);
+
+        if (body.TryGetProperty("kidsGenres", out var g1) && SanitizeStringList(g1) is { } kg) cfg.KidsGenres = kg;
+        if (body.TryGetProperty("christmasGenres", out var g2) && SanitizeStringList(g2) is { } cg) cfg.ChristmasGenres = cg;
+        if (body.TryGetProperty("halloweenGenres", out var g3) && SanitizeStringList(g3) is { } hg) cfg.HalloweenGenres = hg;
+        if (body.TryGetProperty("soundtrackGenres", out var g4) && SanitizeStringList(g4) is { } sg) cfg.SoundtrackGenres = sg;
+        if (body.TryGetProperty("kidsLibraryIds", out var l1) && SanitizeStringList(l1) is { } kl) cfg.KidsLibraryIds = kl;
+        if (body.TryGetProperty("holidayLibraryIds", out var l2) && SanitizeStringList(l2) is { } hl) cfg.HolidayLibraryIds = hl;
+
+        var sm = body.TryGetProperty("defaultChristmasStartMonth", out var smEl) && smEl.TryGetInt32(out var smv) ? smv : cfg.DefaultChristmasStartMonth;
+        var sd = body.TryGetProperty("defaultChristmasStartDay", out var sdEl) && sdEl.TryGetInt32(out var sdv) ? sdv : cfg.DefaultChristmasStartDay;
+        var em = body.TryGetProperty("defaultChristmasEndMonth", out var emEl) && emEl.TryGetInt32(out var emv) ? emv : cfg.DefaultChristmasEndMonth;
+        var ed = body.TryGetProperty("defaultChristmasEndDay", out var edEl) && edEl.TryGetInt32(out var edv) ? edv : cfg.DefaultChristmasEndDay;
+        if (IsValidMonthDay(sm, sd) && IsValidMonthDay(em, ed))
+        {
+            cfg.DefaultChristmasStartMonth = sm;
+            cfg.DefaultChristmasStartDay = sd;
+            cfg.DefaultChristmasEndMonth = em;
+            cfg.DefaultChristmasEndDay = ed;
+        }
+
+        Plugin.Instance.SaveConfiguration();
+        MixCatalogCache.Clear();
+        return Ok(SerializeAdminConfig(cfg));
     }
 }
