@@ -35,13 +35,15 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             }
 
             var thumbPath = Path.Combine(pluginDir, "thumb.png");
-            if (!File.Exists(thumbPath))
+            using var stream = assembly.GetManifestResourceStream("Jellyfin.Plugin.Janthina.thumb.png");
+            if (stream is not null)
             {
-                using var stream = assembly.GetManifestResourceStream("Jellyfin.Plugin.Janthina.thumb.png");
-                if (stream is not null)
+                using var ms = new MemoryStream();
+                stream.CopyTo(ms);
+                var embeddedBytes = ms.ToArray();
+                if (!File.Exists(thumbPath) || !File.ReadAllBytes(thumbPath).AsSpan().SequenceEqual(embeddedBytes))
                 {
-                    using var file = File.Create(thumbPath);
-                    stream.CopyTo(file);
+                    File.WriteAllBytes(thumbPath, embeddedBytes);
                 }
             }
 
