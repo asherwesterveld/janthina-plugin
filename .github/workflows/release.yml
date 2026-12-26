@@ -25,20 +25,29 @@ jobs:
           key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
           restore-keys: nuget-${{ runner.os }}-
 
+      - name: Read version from build.yaml
+        id: ver
+        run: |
+          VERSION=$(grep '^version:' build.yaml | head -n1 | sed 's/version: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]')
+          TARGET_ABI=$(grep '^targetAbi:' build.yaml | head -n1 | sed 's/targetAbi: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "target_abi=${TARGET_ABI}" >> "$GITHUB_OUTPUT"
+
       - name: Test
-        run: dotnet test -c Release
+        run: dotnet test -c Release -p:Version="${{ steps.ver.outputs.version }}"
 
       - name: Build
-        run: dotnet build -c Release --no-restore
+        run: dotnet build -c Release --no-restore -p:Version="${{ steps.ver.outputs.version }}"
 
       - name: Package plugin ZIP & manifest entry
         id: pkg
         run: |
-          VERSION=$(grep '^version:' build.yaml | head -n1 | sed 's/version: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]')
-          TARGET_ABI=$(grep '^targetAbi:' build.yaml | head -n1 | sed 's/targetAbi: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]')
+          VERSION="${{ steps.ver.outputs.version }}"
+          TARGET_ABI="${{ steps.ver.outputs.target_abi }}"
           ZIP_NAME="Janthina_${VERSION}.zip"
           mkdir -p dist
           cp Jellyfin.Plugin.Janthina/bin/Release/net10.0/Jellyfin.Plugin.Janthina.dll dist/
+          cp Jellyfin.Plugin.Janthina/thumb.png dist/
           cp build.yaml dist/
           (cd dist && zip -r "../${ZIP_NAME}" .)
           CHECKSUM=$(md5sum "${ZIP_NAME}" | awk '{print $1}')
