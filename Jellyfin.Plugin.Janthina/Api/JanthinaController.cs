@@ -50,11 +50,61 @@ public class JanthinaController : ControllerBase
         _recommendations = recommendations;
     }
 
+    private static bool TryParseNonEmptyGuid(string? raw, out Guid parsed)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) && Guid.TryParse(raw, out parsed) && parsed != Guid.Empty)
+        {
+            return true;
+        }
+
+        parsed = Guid.Empty;
+        return false;
+    }
+
     private bool TryGetUserId(out Guid userId)
     {
         var raw = User.FindFirstValue("Jellyfin-UserId")
                   ?? User.FindFirstValue(ClaimTypes.NameIdentifier);
-        return Guid.TryParse(raw, out userId) && userId != Guid.Empty;
+        return TryParseNonEmptyGuid(raw, out userId);
+    }
+
+    private bool TryResolveMixContext(
+        out Guid userId,
+        out Jellyfin.Database.Implementations.Entities.User? user,
+        out ActionResult? errorResult,
+        bool requireUser = true)
+    {
+        if (!SmartMixesEnabled)
+        {
+            userId = Guid.Empty;
+            user = null;
+            errorResult = FeatureDisabled("Smart mixes are disabled by the server administrator.");
+            return false;
+        }
+
+        if (!TryGetUserId(out userId))
+        {
+            user = null;
+            errorResult = Unauthorized();
+            return false;
+        }
+
+        if (requireUser)
+        {
+            user = _userManager.GetUserById(userId);
+            if (user is null)
+            {
+                errorResult = Unauthorized();
+                return false;
+            }
+        }
+        else
+        {
+            user = null;
+        }
+
+        errorResult = null;
+        return true;
     }
 
     private static Configuration.PluginConfiguration? CurrentConfig => Plugin.Instance?.Configuration;
@@ -224,16 +274,8 @@ public class JanthinaController : ControllerBase
             return Unauthorized();
         }
 
-        await SheetSyncLock.WaitAsync(HttpContext.RequestAborted).ConfigureAwait(false);
-        try
-        {
-            await PullAndPushSheetAsync(HttpContext.RequestAborted).ConfigureAwait(false);
-            return Ok(await _store.GetMediaRequestsAsync(userId).ConfigureAwait(false));
-        }
-        finally
-        {
-            SheetSyncLock.Release();
-        }
+        await PullAndPushSheetAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+        return Ok(await _store.GetMediaRequestsAsync(userId).ConfigureAwait(false));
     }
 
     [HttpGet("admin/requests")]
@@ -287,11 +329,19 @@ public class JanthinaController : ControllerBase
         return NoContent();
     }
 
-    private Task PullAndPushSheetAsync(CancellationToken ct, string? requestId = null)
+    private async Task PullAndPushSheetAsync(CancellationToken ct, string? requestId = null)
     {
-        var cfg = Plugin.Instance?.Configuration;
-        return _sheets.SyncAsync(_store, cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret,
-            ct, requestId, uid => _userManager.GetUserById(uid)?.Username);
+        await SheetSyncLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var cfg = CurrentConfig;
+            await _sheets.SyncAsync(_store, cfg?.GoogleSheetsWebhookUrl, cfg?.GoogleSheetsWebhookSecret,
+                ct, requestId, uid => _userManager.GetUserById(uid)?.Username).ConfigureAwait(false);
+        }
+        finally
+        {
+            SheetSyncLock.Release();
+        }
     }
 
     [HttpGet("artists/followed")]
@@ -320,10 +370,9 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/catalog")]
     public ActionResult<List<MixCardDto>> GetMixCatalog([FromQuery] bool refresh = false)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
+            return errorResult!;
         }
 
         if (!refresh &&
@@ -331,12 +380,6 @@ public class JanthinaController : ControllerBase
             cached.ExpiresUtc > DateTime.UtcNow)
         {
             return Ok(cached.Cards);
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
         }
 
         var cards = new List<MixCardDto>
@@ -388,7 +431,7 @@ public class JanthinaController : ControllerBase
             }
         };
 
-        var topTracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var topTracks = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -396,7 +439,7 @@ public class JanthinaController : ControllerBase
             Limit = 120
         }).OfType<Audio>().ToList();
 
-        var recentAdded = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var recentAdded = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -404,7 +447,7 @@ public class JanthinaController : ControllerBase
             Limit = 30
         }).OfType<Audio>().ToList();
 
-        var favTracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var favTracks = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -443,7 +486,7 @@ public class JanthinaController : ControllerBase
 
         var supermixPreviews = ExtractPreviewIds(InterleaveTracks(favTracks, topTracks, recentAdded).Concat(recentAdded).Concat(topTracks));
         var onRepeatPreviews = ExtractPreviewIds(topTracks.Concat(recentAdded));
-        var explorePreviews = ExtractPreviewIds(recentAdded.Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) == 0).Concat(recentAdded).Concat(topTracks));
+        var explorePreviews = ExtractPreviewIds(recentAdded.Where(a => (_userDataManager.GetUserData(user!, a)?.PlayCount ?? 0) == 0).Concat(recentAdded).Concat(topTracks));
         var forgottenPreviews = ExtractPreviewIds(favTracks.Concat(topTracks).Concat(recentAdded));
         var recentPreviews = ExtractPreviewIds(recentAdded.Concat(topTracks));
 
@@ -460,7 +503,7 @@ public class JanthinaController : ControllerBase
 
         foreach (var t in topTracks)
         {
-            var plays = Math.Max(1, _userDataManager.GetUserData(user, t)?.PlayCount ?? 1);
+            var plays = Math.Max(1, _userDataManager.GetUserData(user!, t)?.PlayCount ?? 1);
             var artistName = (t.Artists ?? []).FirstOrDefault() ?? (t.AlbumArtists ?? []).FirstOrDefault();
             if (!string.IsNullOrWhiteSpace(artistName))
             {
@@ -492,25 +535,31 @@ public class JanthinaController : ControllerBase
             }
         }
 
+        List<Guid> BuildCategoryPreviews(List<Audio> seedTracks, InternalItemsQuery fallbackQuery)
+        {
+            var previews = ExtractPreviewIds(seedTracks);
+            if (previews.Count < 4)
+            {
+                var more = _libraryManager.GetItemList(fallbackQuery).OfType<Audio>();
+                previews = ExtractPreviewIds(seedTracks.Concat(more));
+            }
+            return previews;
+        }
+
         foreach (var kv in artistScores.OrderByDescending(x => x.Value.Count).Where(x => x.Value.ArtistId != null).Take(2))
         {
             var artistId = kv.Value.ArtistId!.Value;
             var seedTracks = topTracks
                 .Where(t => ((t.Artists ?? []).FirstOrDefault() ?? (t.AlbumArtists ?? []).FirstOrDefault()) == kv.Key)
                 .ToList();
-            var previews = ExtractPreviewIds(seedTracks);
-            if (previews.Count < 4)
+            var previews = BuildCategoryPreviews(seedTracks, new InternalItemsQuery(user!)
             {
-                var more = _libraryManager.GetItemList(new InternalItemsQuery(user)
-                {
-                    IncludeItemTypes = [BaseItemKind.Audio],
-                    Recursive = true,
-                    ArtistIds = [artistId],
-                    OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
-                    Limit = 40
-                }).OfType<Audio>();
-                previews = ExtractPreviewIds(seedTracks.Concat(more));
-            }
+                IncludeItemTypes = [BaseItemKind.Audio],
+                Recursive = true,
+                ArtistIds = [artistId],
+                OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+                Limit = 40
+            });
 
             cards.Add(new MixCardDto
             {
@@ -530,19 +579,14 @@ public class JanthinaController : ControllerBase
             var seedTracks = topTracks
                 .Where(t => (t.Genres ?? []).Contains(kv.Key, StringComparer.OrdinalIgnoreCase))
                 .ToList();
-            var previews = ExtractPreviewIds(seedTracks);
-            if (previews.Count < 4)
+            var previews = BuildCategoryPreviews(seedTracks, new InternalItemsQuery(user!)
             {
-                var more = _libraryManager.GetItemList(new InternalItemsQuery(user)
-                {
-                    IncludeItemTypes = [BaseItemKind.Audio],
-                    Recursive = true,
-                    Genres = [kv.Key],
-                    OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
-                    Limit = 40
-                }).OfType<Audio>();
-                previews = ExtractPreviewIds(seedTracks.Concat(more));
-            }
+                IncludeItemTypes = [BaseItemKind.Audio],
+                Recursive = true,
+                Genres = [kv.Key],
+                OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+                Limit = 40
+            });
 
             cards.Add(new MixCardDto
             {
@@ -561,19 +605,14 @@ public class JanthinaController : ControllerBase
             var seedTracks = topTracks
                 .Where(t => t.ProductionYear is >= 1950 and <= 2039 && (t.ProductionYear.Value / 10 * 10) == kv.Key)
                 .ToList();
-            var previews = ExtractPreviewIds(seedTracks);
-            if (previews.Count < 4)
+            var previews = BuildCategoryPreviews(seedTracks, new InternalItemsQuery(user!)
             {
-                var more = _libraryManager.GetItemList(new InternalItemsQuery(user)
-                {
-                    IncludeItemTypes = [BaseItemKind.Audio],
-                    Recursive = true,
-                    Years = Enumerable.Range(kv.Key, 10).ToArray(),
-                    OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
-                    Limit = 40
-                }).OfType<Audio>();
-                previews = ExtractPreviewIds(seedTracks.Concat(more));
-            }
+                IncludeItemTypes = [BaseItemKind.Audio],
+                Recursive = true,
+                Years = Enumerable.Range(kv.Key, 10).ToArray(),
+                OrderBy = [(ItemSortBy.Random, SortOrder.Ascending)],
+                Limit = 40
+            });
 
             cards.Add(new MixCardDto
             {
@@ -587,9 +626,15 @@ public class JanthinaController : ControllerBase
             });
         }
 
-        if (DateTime.UtcNow.Month == 12)
+        var cfg = CurrentConfig ?? new Configuration.PluginConfiguration();
+        if (RecommendationEngine.IsInSeasonalWindow(
+            DateTime.UtcNow,
+            cfg.DefaultChristmasStartMonth,
+            cfg.DefaultChristmasStartDay,
+            cfg.DefaultChristmasEndMonth,
+            cfg.DefaultChristmasEndDay))
         {
-            var christmasTracks = GetChristmasTracks(user);
+            var christmasTracks = GetChristmasTracks(user!);
             if (christmasTracks.Count > 0)
             {
                 cards.Insert(1, new MixCardDto
@@ -643,36 +688,19 @@ public class JanthinaController : ControllerBase
     [HttpGet("mixes/christmas")]
     public async Task<ActionResult<SmartMixResponse>> GetChristmasMix([FromQuery] int limit = 50)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
-        var candidates = GetChristmasTracks(user)
-            .OrderByDescending(a => _userDataManager.GetUserData(user, a)?.IsFavorite == true ? 1 : 0)
-            .ThenByDescending(a => _userDataManager.GetUserData(user, a)?.PlayCount ?? 0);
+        var candidates = GetChristmasTracks(user!)
+            .OrderByDescending(a => _userDataManager.GetUserData(user!, a)?.IsFavorite == true ? 1 : 0)
+            .ThenByDescending(a => _userDataManager.GetUserData(user!, a)?.PlayCount ?? 0);
 
-        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 4, excludedIds: disliked)
-            .Select(MapMixItem)
-            .ToList();
-
-        return Ok(new SmartMixResponse
-        {
-            Name = "Christmas Mix",
-            MixType = "christmas",
-            Source = "jellyfin",
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = items
-        });
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 4, excludedIds: disliked);
+        return Ok(BuildSmartMixResponse("Christmas Mix", "christmas", "jellyfin", items));
     }
 
     [HttpGet("dislikes")]
@@ -695,12 +723,13 @@ public class JanthinaController : ControllerBase
             return Unauthorized();
         }
 
-        if (string.IsNullOrWhiteSpace(itemId) || !Guid.TryParse(itemId, out var parsedId) || parsedId == Guid.Empty)
+        if (!TryParseNonEmptyGuid(itemId, out var parsedId))
         {
             return BadRequest(new { error = "itemId must be a valid non-empty GUID." });
         }
 
         await _store.SetDislikedTrackAsync(userId, parsedId.ToString("N"), disliked: true).ConfigureAwait(false);
+        MixCatalogCache.TryRemove(userId, out _);
         return NoContent();
     }
 
@@ -712,32 +741,26 @@ public class JanthinaController : ControllerBase
             return Unauthorized();
         }
 
-        if (string.IsNullOrWhiteSpace(itemId) || !Guid.TryParse(itemId, out var parsedId) || parsedId == Guid.Empty)
+        if (!TryParseNonEmptyGuid(itemId, out var parsedId))
         {
             return BadRequest(new { error = "itemId must be a valid non-empty GUID." });
         }
 
         await _store.SetDislikedTrackAsync(userId, parsedId.ToString("N"), disliked: false).ConfigureAwait(false);
+        MixCatalogCache.TryRemove(userId, out _);
         return NoContent();
     }
 
     [HttpGet("mixes/supermix")]
     public async Task<ActionResult<SmartMixResponse>> GetSupermix([FromQuery] int limit = 50)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
-        var favs = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var favs = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -746,7 +769,7 @@ public class JanthinaController : ControllerBase
             Limit = safeLimit * 2
         }).OfType<Audio>();
 
-        var topPlayed = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var topPlayed = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -754,7 +777,7 @@ public class JanthinaController : ControllerBase
             Limit = safeLimit * 2
         }).OfType<Audio>();
 
-        var discovery = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var discovery = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -764,37 +787,22 @@ public class JanthinaController : ControllerBase
 
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
         var blended = InterleaveTracks(favs, topPlayed, discovery);
-        var items = SpreadTracks(blended, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
-
-        return Ok(new SmartMixResponse
-        {
-            Name = "My Mix",
-            MixType = "supermix",
-            Source = "jellyfin",
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = items
-        });
+        var items = SpreadTracks(blended, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked);
+        return Ok(BuildSmartMixResponse("My Mix", "supermix", "jellyfin", items));
     }
 
     [HttpGet("mixes/forgotten-favorites")]
     public async Task<ActionResult<SmartMixResponse>> GetForgottenFavorites([FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
         var cutoff = DateTime.UtcNow.AddDays(-30);
 
-        var favs = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var favs = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -803,52 +811,37 @@ public class JanthinaController : ControllerBase
             Limit = 300
         }).OfType<Audio>();
 
-        var pastHeavy = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var pastHeavy = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
             OrderBy = [(ItemSortBy.PlayCount, SortOrder.Descending)],
             Limit = 500
         }).OfType<Audio>()
-        .Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) >= 3);
+        .Where(a => (_userDataManager.GetUserData(user!, a)?.PlayCount ?? 0) >= 3);
 
         var candidates = InterleaveTwo(favs, pastHeavy)
             .Where(a =>
             {
-                var data = _userDataManager.GetUserData(user, a);
+                var data = _userDataManager.GetUserData(user!, a);
                 return data?.LastPlayedDate == null || data.LastPlayedDate < cutoff;
             });
 
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
-        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
-
-        return Ok(new SmartMixResponse
-        {
-            Name = "Forgotten Favorites",
-            MixType = "forgotten-favorites",
-            Source = "jellyfin",
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = items
-        });
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked);
+        return Ok(BuildSmartMixResponse("Forgotten Favorites", "forgotten-favorites", "jellyfin", items));
     }
 
     [HttpGet("mixes/on-repeat")]
     public async Task<ActionResult<SmartMixResponse>> GetOnRepeat([FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
-        var allTop = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var allTop = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -859,7 +852,7 @@ public class JanthinaController : ControllerBase
         var recentCutoff = DateTime.UtcNow.AddDays(-21);
         var candidates = allTop.Where(a =>
         {
-            var data = _userDataManager.GetUserData(user, a);
+            var data = _userDataManager.GetUserData(user!, a);
             return (data?.PlayCount ?? 0) >= 2 && data?.LastPlayedDate >= recentCutoff;
         }).ToList();
 
@@ -868,46 +861,31 @@ public class JanthinaController : ControllerBase
             var widerCutoff = DateTime.UtcNow.AddDays(-60);
             candidates = allTop.Where(a =>
             {
-                var data = _userDataManager.GetUserData(user, a);
+                var data = _userDataManager.GetUserData(user!, a);
                 return (data?.PlayCount ?? 0) >= 2 && data?.LastPlayedDate >= widerCutoff;
             }).ToList();
         }
 
         if (candidates.Count == 0)
         {
-            candidates = allTop.Where(a => (_userDataManager.GetUserData(user, a)?.PlayCount ?? 0) >= 1).ToList();
+            candidates = allTop.Where(a => (_userDataManager.GetUserData(user!, a)?.PlayCount ?? 0) >= 1).ToList();
         }
 
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
-        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
-
-        return Ok(new SmartMixResponse
-        {
-            Name = "On Repeat",
-            MixType = "on-repeat",
-            Source = "jellyfin",
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = items
-        });
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 4, maxPerAlbum: 3, excludedIds: disliked);
+        return Ok(BuildSmartMixResponse("On Repeat", "on-repeat", "jellyfin", items));
     }
 
     [HttpGet("mixes/recently-discovered")]
     public async Task<ActionResult<SmartMixResponse>> GetRecentlyDiscovered([FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
-        var recent = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var recent = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -917,41 +895,26 @@ public class JanthinaController : ControllerBase
 
         var lowPlay = recent.Where(a =>
         {
-            var data = _userDataManager.GetUserData(user, a);
+            var data = _userDataManager.GetUserData(user!, a);
             return (data?.PlayCount ?? 0) <= 2;
         });
 
         var candidates = lowPlay.Concat(recent);
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
-        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked).Select(MapMixItem).ToList();
-
-        return Ok(new SmartMixResponse
-        {
-            Name = "Recently Discovered",
-            MixType = "recently-discovered",
-            Source = "jellyfin",
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = items
-        });
+        var items = SpreadTracks(candidates, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked);
+        return Ok(BuildSmartMixResponse("Recently Discovered", "recently-discovered", "jellyfin", items));
     }
 
     [HttpGet("mixes/explore")]
     public async Task<ActionResult<SmartMixResponse>> GetExploreMix([FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
-        var recentSeeds = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var recentSeeds = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -959,7 +922,7 @@ public class JanthinaController : ControllerBase
             Limit = 10
         }).OfType<Audio>();
 
-        var favSeeds = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var favSeeds = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -974,7 +937,7 @@ public class JanthinaController : ControllerBase
 
         bool IsUnheardOrStale(Audio a)
         {
-            var data = _userDataManager.GetUserData(user, a);
+            var data = _userDataManager.GetUserData(user!, a);
             return data == null || data.PlayCount == 0 || data.LastPlayedDate == null || data.LastPlayedDate < staleCutoff;
         }
 
@@ -996,7 +959,7 @@ public class JanthinaController : ControllerBase
                     continue;
                 }
 
-                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user) && IsUnheardOrStale(audio))
+                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user!) && IsUnheardOrStale(audio))
                 {
                     audioMuseCandidates.Add(audio);
                 }
@@ -1004,7 +967,7 @@ public class JanthinaController : ControllerBase
         }
 
         var seedGenres = seeds.SelectMany(s => s.Genres).Distinct(StringComparer.OrdinalIgnoreCase).Take(6).ToArray();
-        var genreCandidates = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var genreCandidates = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -1019,14 +982,7 @@ public class JanthinaController : ControllerBase
         var source = amSpread.Count >= 10 ? "audiomuse" : (amSpread.Count > 0 ? "hybrid" : "jellyfin");
         var combined = SpreadTracks(amSpread.Concat(genreCandidates), safeLimit, maxPerArtist: 3, maxPerAlbum: 2, excludedIds: disliked);
 
-        return Ok(new SmartMixResponse
-        {
-            Name = "Explore Mix",
-            MixType = "explore",
-            Source = source,
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = combined.Select(MapMixItem).ToList()
-        });
+        return Ok(BuildSmartMixResponse("Explore Mix", "explore", source, combined));
     }
 
     [HttpGet("mixes/artist")]
@@ -1034,26 +990,19 @@ public class JanthinaController : ControllerBase
         [FromQuery] Guid artistId,
         [FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var artistItem = _libraryManager.GetItemById(artistId);
-        if (artistItem is null || !artistItem.IsVisible(user))
+        if (artistItem is null || !artistItem.IsVisible(user!))
         {
             return NotFound("Artist not found.");
         }
 
         var safeLimit = Math.Clamp(limit, 1, 200);
-        var artistTracks = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var artistTracks = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -1075,14 +1024,14 @@ public class JanthinaController : ControllerBase
             var batches = await Task.WhenAll(tasks).ConfigureAwait(false);
             foreach (var id in batches.SelectMany(b => b))
             {
-                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user))
+                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user!))
                 {
                     similarTracks.Add(audio);
                 }
             }
         }
 
-        var genrePad = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var genrePad = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -1096,14 +1045,7 @@ public class JanthinaController : ControllerBase
         var blended = InterleaveTwo(artistTracks.Take(12), similarTracks.Concat(genrePad));
         var spread = SpreadTracks(blended, safeLimit, maxPerArtist: 8, maxPerAlbum: 3, excludedIds: disliked);
 
-        return Ok(new SmartMixResponse
-        {
-            Name = $"{artistItem.Name} Mix",
-            MixType = "artist",
-            Source = source,
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = spread.Select(MapMixItem).ToList()
-        });
+        return Ok(BuildSmartMixResponse($"{artistItem.Name} Mix", "artist", source, spread));
     }
 
     [HttpGet("mixes/genre")]
@@ -1111,10 +1053,9 @@ public class JanthinaController : ControllerBase
         [FromQuery] string genre,
         [FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult, requireUser: false))
         {
-            return Unauthorized();
+            return errorResult!;
         }
 
         if (string.IsNullOrWhiteSpace(genre))
@@ -1122,7 +1063,7 @@ public class JanthinaController : ControllerBase
             return BadRequest("genre is required.");
         }
 
-        var user = _userManager.GetUserById(userId);
+        user = _userManager.GetUserById(userId);
         if (user is null)
         {
             return Unauthorized();
@@ -1140,14 +1081,7 @@ public class JanthinaController : ControllerBase
 
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
         var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked);
-        return Ok(new SmartMixResponse
-        {
-            Name = $"{genre.Trim()} Mix",
-            MixType = "genre",
-            Source = "jellyfin",
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = spread.Select(MapMixItem).ToList()
-        });
+        return Ok(BuildSmartMixResponse($"{genre.Trim()} Mix", "genre", "jellyfin", spread));
     }
 
     [HttpGet("mixes/decade")]
@@ -1155,10 +1089,9 @@ public class JanthinaController : ControllerBase
         [FromQuery] int decade,
         [FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult, requireUser: false))
         {
-            return Unauthorized();
+            return errorResult!;
         }
 
         if (decade < 1800 || decade > 2999)
@@ -1166,7 +1099,7 @@ public class JanthinaController : ControllerBase
             return BadRequest(new { error = "Decade must be between 1800 and 2999." });
         }
 
-        var user = _userManager.GetUserById(userId);
+        user = _userManager.GetUserById(userId);
         if (user is null)
         {
             return Unauthorized();
@@ -1185,14 +1118,7 @@ public class JanthinaController : ControllerBase
 
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
         var spread = SpreadTracks(tracks, safeLimit, maxPerArtist: 3, maxPerAlbum: 3, excludedIds: disliked);
-        return Ok(new SmartMixResponse
-        {
-            Name = $"{decade}s Mix",
-            MixType = "decade",
-            Source = "jellyfin",
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = spread.Select(MapMixItem).ToList()
-        });
+        return Ok(BuildSmartMixResponse($"{decade}s Mix", "decade", "jellyfin", spread));
     }
 
     [HttpGet("mixes/instant")]
@@ -1200,20 +1126,13 @@ public class JanthinaController : ControllerBase
         [FromQuery] Guid seedItemId,
         [FromQuery] int limit = 40)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out var user, out var errorResult))
         {
-            return Unauthorized();
-        }
-
-        var user = _userManager.GetUserById(userId);
-        if (user is null)
-        {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var seed = _libraryManager.GetItemById(seedItemId);
-        if (seed is null || !seed.IsVisible(user))
+        if (seed is null || !seed.IsVisible(user!))
         {
             return NotFound("Seed item not found.");
         }
@@ -1239,7 +1158,7 @@ public class JanthinaController : ControllerBase
                     continue;
                 }
 
-                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user))
+                if (_libraryManager.GetItemById(id) is Audio audio && audio.IsVisible(user!))
                 {
                     audioMuseTracks.Add(audio);
                 }
@@ -1249,21 +1168,13 @@ public class JanthinaController : ControllerBase
         var disliked = await _store.GetDislikedTrackIdsAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false);
         if (audioMuseTracks.Count >= 5)
         {
-            return Ok(new SmartMixResponse
-            {
-                Name = $"Mix based on {seed.Name}",
-                MixType = "instant",
-                Source = "audiomuse",
-                GeneratedAtMs = JanthinaStore.NowMs(),
-                Items = audioMuseTracks
-                    .Where(a => !disliked.Contains(a.Id.ToString("N")))
-                    .Take(safeLimit)
-                    .Select(MapMixItem)
-                    .ToList()
-            });
+            var amItems = audioMuseTracks
+                .Where(a => !disliked.Contains(a.Id.ToString("N")))
+                .Take(safeLimit);
+            return Ok(BuildSmartMixResponse($"Mix based on {seed.Name}", "instant", "audiomuse", amItems));
         }
 
-        var genreMatches = _libraryManager.GetItemList(new InternalItemsQuery(user)
+        var genreMatches = _libraryManager.GetItemList(new InternalItemsQuery(user!)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true,
@@ -1278,19 +1189,10 @@ public class JanthinaController : ControllerBase
         var combined = audioMuseTracks
             .Where(a => !disliked.Contains(a.Id.ToString("N")))
             .Concat(jfSpread)
-            .Take(safeLimit)
-            .Select(MapMixItem)
-            .ToList();
+            .Take(safeLimit);
         var source = audioMuseTracks.Count > 0 ? "hybrid" : "jellyfin";
 
-        return Ok(new SmartMixResponse
-        {
-            Name = $"Mix based on {seed.Name}",
-            MixType = "instant",
-            Source = source,
-            GeneratedAtMs = JanthinaStore.NowMs(),
-            Items = combined
-        });
+        return Ok(BuildSmartMixResponse($"Mix based on {seed.Name}", "instant", source, combined));
     }
 
     private static IEnumerable<Audio> InterleaveTwo(IEnumerable<Audio> a, IEnumerable<Audio> b)
@@ -1401,7 +1303,7 @@ public class JanthinaController : ControllerBase
         return result;
     }
 
-    private static SmartMixItemDto MapMixItem(Audio audio) => new()
+    private static SmartMixItemDto MapMixItemDto(Audio audio) => new()
     {
         Id = audio.Id,
         Title = audio.Name,
@@ -1409,6 +1311,19 @@ public class JanthinaController : ControllerBase
         Album = audio.Album,
         AlbumId = audio.AlbumEntity?.Id,
         RunTimeTicks = audio.RunTimeTicks
+    };
+
+    private static SmartMixResponse BuildSmartMixResponse(
+        string name,
+        string mixType,
+        string source,
+        IEnumerable<Audio> tracks) => new()
+    {
+        Name = name,
+        MixType = mixType,
+        Source = source,
+        GeneratedAtMs = JanthinaStore.NowMs(),
+        Items = tracks.Select(MapMixItemDto).ToList()
     };
 
     // =========================================================================
@@ -1425,10 +1340,9 @@ public class JanthinaController : ControllerBase
         [FromQuery] bool refresh = false,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out _, out var errorResult, requireUser: false))
         {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var response = await _recommendations
@@ -1443,10 +1357,9 @@ public class JanthinaController : ControllerBase
         [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out _, out var errorResult, requireUser: false))
         {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var response = await _recommendations
@@ -1464,10 +1377,9 @@ public class JanthinaController : ControllerBase
         [FromQuery] int utcOffsetMinutes = 0,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out _, out var errorResult, requireUser: false))
         {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var response = await _recommendations
@@ -1487,10 +1399,9 @@ public class JanthinaController : ControllerBase
         [FromQuery] bool debug = false,
         CancellationToken cancellationToken = default)
     {
-        if (!SmartMixesEnabled) return FeatureDisabled("Smart mixes are disabled by the server administrator.");
-        if (!TryGetUserId(out var userId))
+        if (!TryResolveMixContext(out var userId, out _, out var errorResult, requireUser: false))
         {
-            return Unauthorized();
+            return errorResult!;
         }
 
         var response = await _recommendations
@@ -1547,12 +1458,13 @@ public class JanthinaController : ControllerBase
         }
 
         var kind = JanthinaStore.ExclusionKind(request?.ItemKind ?? "song");
-        if (!Guid.TryParse(itemId, out var id) || kind == null)
+        if (!TryParseNonEmptyGuid(itemId, out var id) || kind == null)
         {
             return BadRequest();
         }
 
         await _store.SetExcludedAsync(userId, itemId, true, kind).ConfigureAwait(false);
+        MixCatalogCache.TryRemove(userId, out _);
         return Ok(new { itemId = id.ToString("N"), itemKind = kind, excluded = true });
     }
 
@@ -1565,12 +1477,13 @@ public class JanthinaController : ControllerBase
         }
 
         var kind = JanthinaStore.ExclusionKind(itemKind);
-        if (!Guid.TryParse(itemId, out var id) || (itemKind != null && kind == null))
+        if (!TryParseNonEmptyGuid(itemId, out var id) || (itemKind != null && kind == null))
         {
             return BadRequest();
         }
 
         await _store.SetExcludedAsync(userId, itemId, false, kind).ConfigureAwait(false);
+        MixCatalogCache.TryRemove(userId, out _);
         return Ok(new { itemId = id.ToString("N"), itemKind = kind, excluded = false });
     }
 

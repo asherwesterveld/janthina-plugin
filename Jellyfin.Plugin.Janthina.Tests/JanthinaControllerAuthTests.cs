@@ -405,9 +405,13 @@ public sealed class JanthinaControllerAuthTests : IDisposable
         var validId = Guid.NewGuid().ToString("N");
 
         Assert.IsType<BadRequestResult>(await controller.AddExclusion("not-a-guid", new ExclusionRequestDto { ItemKind = "song" }));
+        Assert.IsType<BadRequestResult>(await controller.AddExclusion(Guid.Empty.ToString("D"), new ExclusionRequestDto { ItemKind = "song" }));
+        Assert.IsType<BadRequestResult>(await controller.AddExclusion(Guid.Empty.ToString("N"), new ExclusionRequestDto { ItemKind = "song" }));
         Assert.IsType<BadRequestResult>(await controller.AddExclusion(validId, new ExclusionRequestDto { ItemKind = "podcast" }));
 
         Assert.IsType<BadRequestResult>(await controller.RemoveExclusion("not-a-guid", "song"));
+        Assert.IsType<BadRequestResult>(await controller.RemoveExclusion(Guid.Empty.ToString("D"), "song"));
+        Assert.IsType<BadRequestResult>(await controller.RemoveExclusion(Guid.Empty.ToString("N"), "song"));
         Assert.IsType<BadRequestResult>(await controller.RemoveExclusion(validId, "podcast"));
 
         var added = Assert.IsType<OkObjectResult>(await controller.AddExclusion(validId, new ExclusionRequestDto { ItemKind = "album" }));

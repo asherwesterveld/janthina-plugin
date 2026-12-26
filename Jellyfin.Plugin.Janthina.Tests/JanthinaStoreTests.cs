@@ -354,4 +354,95 @@ public sealed class JanthinaStoreTests : IDisposable
         var pruned = await _store.RunMaintenanceAsync(tombstoneRetentionDays: 30);
         Assert.True(pruned >= 0);
     }
+
+    [Fact]
+    public async Task RunMaintenance_PrunesTombstonesStaleCachesAndOldTelemetryWhileKeepingActiveRows()
+    {
+        var user = Guid.NewGuid();
+        const long dayMs = 24L * 60 * 60 * 1000;
+        const long now = 200 * dayMs;
+
+        await _store.MergePodcastSyncAsync(user, new PodcastSyncRequest
+        {
+            CursorVersion = PodcastSyncResponse.CurrentVersion,
+            Subscriptions =
+            [
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/expired-deleted.xml",
+                    Title = "Expired Deleted",
+                    IsDeleted = true,
+                    UpdatedAt = now - 45 * dayMs
+                },
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/recent-deleted.xml",
+                    Title = "Recent Deleted",
+                    IsDeleted = true,
+                    UpdatedAt = now - 5 * dayMs
+                },
+                new PodcastSubscriptionDto
+                {
+                    FeedUrl = "https://example.com/old-active.xml",
+                    Title = "Old Active",
+                    IsDeleted = false,
+                    UpdatedAt = now - 90 * dayMs
+                }
+            ],
+            EpisodeStates =
+            [
+                new EpisodeStateDto
+                {
+                    EpisodeId = "ep:old-active",
+                    Played = true,
+                    InboxState = -1,
+                    PositionMs = 1234,
+                    UpdatedAt = now - 90 * dayMs
+                }
+            ]
+        });
+
+        var trackId = Guid.NewGuid().ToString("N");
+        await _store.SetDislikedTrackAsync(user, trackId, disliked: true);
+        await _store.UpsertFollowedArtistsAsync(user, new FollowedArtistsDto
+        {
+            Artists = ["Daft Punk"],
+            UpdatedAt = now - 90 * dayMs
+        });
+
+        await _store.SetCacheAsync("mix:stale", "{}", nowMsOverride: now - 2 * dayMs);
+        await _store.SetCacheAsync("mix:fresh", "{}", nowMsOverride: now - 60_000);
+
+        await _store.InsertTelemetryEventsAsync(user,
+        [
+            ("early_skip", trackId, null, now - 45 * dayMs),
+            ("early_skip", trackId, null, now - 5 * dayMs)
+        ]);
+
+        var pruned = await _store.RunMaintenanceAsync(tombstoneRetentionDays: 30, nowMsOverride: now);
+        Assert.Equal(3, pruned);
+
+        var syncAfter = await _store.GetPodcastSyncAsync(user, 0);
+        Assert.Equal(2, syncAfter.Subscriptions.Count);
+        Assert.DoesNotContain(syncAfter.Subscriptions, s => s.FeedUrl.EndsWith("expired-deleted.xml", StringComparison.Ordinal));
+        Assert.Single(syncAfter.EpisodeStates);
+
+        Assert.Contains(trackId, await _store.GetDislikedTrackIdsAsync(user));
+        Assert.Single((await _store.GetFollowedArtistsAsync(user))!.Artists);
+
+        Assert.Null(await _store.GetCacheAsync("mix:stale"));
+        Assert.NotNull(await _store.GetCacheAsync("mix:fresh"));
+
+        var skipCounts = await _store.GetEarlySkipCountsAsync(user);
+        Assert.Equal(1, skipCounts[trackId]);
+    }
+
+    [Fact]
+    public async Task GetDislikedTrackIds_RespectsCancellationToken()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => _store.GetDislikedTrackIdsAsync(Guid.NewGuid(), cts.Token));
+    }
 }

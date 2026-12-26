@@ -1,4 +1,10 @@
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.Janthina.Data;
 using Jellyfin.Plugin.Janthina.Services;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Audio;
+using MediaBrowser.Controller.Library;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Jellyfin.Plugin.Janthina.Tests;
@@ -203,5 +209,154 @@ public class RecommendationEngineTests
             LastPlayedUtc: DateTime.UtcNow.AddDays(-5),
             EarlySkips: 0,
             HouseholdOtherUserPlays: 0);
+    }
+}
+
+[Collection("PluginInstance")]
+public sealed class RecommendationEngineLiveLoadTests : IDisposable
+{
+    private readonly PluginTestHost _host;
+    private readonly string _dbPath;
+    private readonly JanthinaStore _store;
+
+    public RecommendationEngineLiveLoadTests(PluginTestHost host)
+    {
+        _host = host;
+        _host.SaveConfigSnapshot();
+        _dbPath = Path.Combine(Path.GetTempPath(), $"janthina_rec_live_{Guid.NewGuid():N}.db");
+        _store = new JanthinaStore(_dbPath);
+    }
+
+    public void Dispose()
+    {
+        _host.RestoreConfigSnapshot();
+        _store.Dispose();
+        if (File.Exists(_dbPath))
+        {
+            File.Delete(_dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task LoadLibrary_MemoizesCollectionFoldersByParentAndPrecomputesOtherUserPlays()
+    {
+        var user = new User("primary", "default", "default");
+        var otherUser = new User("household", "default", "default");
+        var kidsLibId = Guid.NewGuid();
+        var albumA = Guid.NewGuid();
+        var albumB = Guid.NewGuid();
+
+        var cfg = Plugin.Instance!.Configuration;
+        cfg.KidsLibraryIds = [kidsLibId.ToString("D")];
+        cfg.HolidayLibraryIds = [];
+        cfg.AudioMuseBaseUrl = string.Empty;
+
+        var tracks = new List<Audio>();
+        for (var i = 0; i < 12; i++)
+        {
+            tracks.Add(new Audio
+            {
+                Id = Guid.NewGuid(),
+                Name = $"Track {i}",
+                ParentId = i < 6 ? albumA : albumB,
+                Artists = [$"Artist {i}"],
+                Genres = ["Pop"],
+                DateCreated = DateTime.UtcNow.AddDays(-5)
+            });
+        }
+
+        // Only one track was played by the other user; the remaining 11 tracks were unplayed by both.
+        var playedByOther = tracks[0];
+        var collectionFolderCalls = 0;
+        var otherUserDataCalls = 0;
+
+        var libraryManager = InterfaceStub<ILibraryManager>.Create((_, method, args) =>
+        {
+            if (method.Name == nameof(ILibraryManager.GetItemList) && args is [InternalItemsQuery q])
+            {
+                if (q.IsPlayed == true && q.User?.Id == otherUser.Id)
+                {
+                    return new List<BaseItem> { playedByOther };
+                }
+
+                return tracks.Cast<BaseItem>().ToList();
+            }
+
+            if (method.Name == nameof(ILibraryManager.GetCollectionFolders))
+            {
+                Interlocked.Increment(ref collectionFolderCalls);
+                return new List<Folder>
+                {
+                    new CollectionFolder { Id = kidsLibId, Name = "Kids Music" }
+                };
+            }
+
+            return null;
+        });
+
+        var userManager = InterfaceStub<IUserManager>.Create((_, method, args) =>
+        {
+            if (method.Name == nameof(IUserManager.GetUserById) && args is [Guid id])
+            {
+                return id == user.Id ? user : (id == otherUser.Id ? otherUser : null);
+            }
+
+            if (method.Name == nameof(IUserManager.GetUsers))
+            {
+                return new List<User> { user, otherUser };
+            }
+
+            return null;
+        });
+
+        var userDataManager = InterfaceStub<IUserDataManager>.Create((_, method, args) =>
+        {
+            if (method.Name == nameof(IUserDataManager.GetUserData) && args is [User u, BaseItem item])
+            {
+                if (u.Id == otherUser.Id)
+                {
+                    Interlocked.Increment(ref otherUserDataCalls);
+                    if (item.Id == playedByOther.Id)
+                    {
+                        return new UserItemData { PlayCount = 5, Played = true, Key = item.Id.ToString("N") };
+                    }
+                }
+
+                return new UserItemData { PlayCount = 0, Key = item.Id.ToString("N") };
+            }
+
+            return null;
+        });
+
+        var engine = new RecommendationEngine(
+            _store,
+            libraryManager,
+            userManager,
+            userDataManager,
+            new AudioMuseClient(NullLogger<AudioMuseClient>.Instance));
+
+        var prevLibraryManager = BaseItem.LibraryManager;
+        BaseItem.LibraryManager = libraryManager;
+        try
+        {
+            var dial = await engine.BuildSpeedDialAsync(user.Id, mood: "kids", kidsQuotaOverride: null, christmasWindow: null, debug: false);
+
+            // 12 tracks across 2 ParentIds -> GetCollectionFolders called only 2 times (once per ParentId).
+            Assert.Equal(2, collectionFolderCalls);
+            // GetUserData for otherUser only called once for the 1 track returned by IsPlayed = true (not 12 times!).
+            Assert.Equal(1, otherUserDataCalls);
+            Assert.NotEmpty(dial.Tiles);
+            Assert.All(dial.Tiles, t => Assert.Equal("kids", t.Lane));
+
+            // When no Kids/Holiday library IDs are configured, GetCollectionFolders is skipped completely.
+            cfg.KidsLibraryIds = [];
+            collectionFolderCalls = 0;
+            _ = await engine.BuildMixHubAsync(user.Id, christmasWindow: null);
+            Assert.Equal(0, collectionFolderCalls);
+        }
+        finally
+        {
+            BaseItem.LibraryManager = prevLibraryManager;
+        }
     }
 }

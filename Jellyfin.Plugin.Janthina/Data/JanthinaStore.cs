@@ -238,33 +238,51 @@ public sealed class JanthinaStore : IDisposable
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    public async Task<int> RunMaintenanceAsync(int tombstoneRetentionDays = 90)
+    public async Task<int> RunMaintenanceAsync(
+        int tombstoneRetentionDays = 90,
+        CancellationToken ct = default,
+        long? nowMsOverride = null)
     {
         var days = Math.Clamp(tombstoneRetentionDays, 7, 365);
-        var cutoffMs = DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds();
-        await _writeLock.WaitAsync().ConfigureAwait(false);
+        var nowMs = nowMsOverride ?? NowMs();
+        var cutoffMs = nowMs - (long)days * 24L * 60L * 60L * 1000L;
+        var cacheCutoffMs = nowMs - 24L * 60L * 60L * 1000L;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            using var conn = OpenConnection();
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+
             var pruned = 0;
-            foreach (var table in new[] { "podcast_subscriptions", "episode_states", "disliked_tracks", "followed_artists" })
+
+            await using (var delSubs = conn.CreateCommand())
             {
-                try
-                {
-                    using var del = conn.CreateCommand();
-                    del.CommandText = $"DELETE FROM {table} WHERE is_deleted = 1 AND updated_at < $cutoff;";
-                    del.Parameters.AddWithValue("$cutoff", cutoffMs);
-                    pruned += await del.ExecuteNonQueryAsync().ConfigureAwait(false);
-                }
-                catch (SqliteException)
-                {
-                    // Skip tables without is_deleted/updated_at columns
-                }
+                delSubs.CommandText = "DELETE FROM podcast_subscriptions WHERE is_deleted = 1 AND updated_at < $cutoff;";
+                delSubs.Parameters.AddWithValue("$cutoff", cutoffMs);
+                pruned += await delSubs.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            using var maint = conn.CreateCommand();
-            maint.CommandText = "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);";
-            await maint.ExecuteNonQueryAsync().ConfigureAwait(false);
+            await using (var delCache = conn.CreateCommand())
+            {
+                delCache.CommandText = "DELETE FROM recommendation_cache WHERE updated_at < $cacheCutoff;";
+                delCache.Parameters.AddWithValue("$cacheCutoff", cacheCutoffMs);
+                pruned += await delCache.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await using (var delTelemetry = conn.CreateCommand())
+            {
+                delTelemetry.CommandText = "DELETE FROM telemetry_events WHERE created_at < $cutoff;";
+                delTelemetry.Parameters.AddWithValue("$cutoff", cutoffMs);
+                pruned += await delTelemetry.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await using (var maint = conn.CreateCommand())
+            {
+                maint.CommandText = "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);";
+                await maint.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
             return pruned;
         }
         finally
@@ -807,7 +825,7 @@ public sealed class JanthinaStore : IDisposable
         cmd.Parameters.AddWithValue("$uid", uid);
 
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await reader.ReadAsync().ConfigureAwait(false))
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
             var id = reader.GetString(0);
             if (!string.IsNullOrWhiteSpace(id))

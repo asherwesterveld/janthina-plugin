@@ -513,6 +513,7 @@ public sealed class RecommendationEngine
         var now = DateTime.UtcNow;
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var allCandidates = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
+        var poolById = BuildCandidateIndex(allCandidates);
 
         var impressions = await _store.GetRecentImpressionsAsync(userId, JanthinaStore.NowMs() - 24L * 3600 * 1000).ConfigureAwait(false);
 
@@ -556,7 +557,7 @@ public sealed class RecommendationEngine
         // 1. Add seasonal mixes when active
         if (xmasActive && (normMood is null || normMood == "christmas"))
         {
-            var xmasMix = await BuildMixSummaryTileAsync(userId, "christmas", allCandidates, "HOLIDAY", "adult", cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
+            var xmasMix = await BuildMixSummaryTileAsync(userId, "christmas", allCandidates, poolById, "HOLIDAY", "adult", cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
             if (xmasMix is not null)
             {
                 tiles.Add(xmasMix);
@@ -571,7 +572,7 @@ public sealed class RecommendationEngine
             var kidsCandidates = activePool.Where(c => c.Tags.Contains("kids"))
                 .OrderByDescending(c => c.Affinity * 0.6 + c.Recency * 0.4 + RecentHalloweenPlay(c))
                 .ToList();
-            var kidsTile = await BuildMixSummaryTileAsync(userId, "kids-favorites", allCandidates, "KIDS", "kids", cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
+            var kidsTile = await BuildMixSummaryTileAsync(userId, "kids-favorites", allCandidates, poolById, "KIDS", "kids", cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
             if (kidsTile is not null)
             {
                 tiles.Add(kidsTile);
@@ -607,7 +608,7 @@ public sealed class RecommendationEngine
                 : mixId.Contains("christmas", StringComparison.Ordinal) ? "HOLIDAY"
                 : "MIX";
             var lane = mixId.StartsWith("kids-", StringComparison.Ordinal) ? "kids" : "adult";
-            var tile = await BuildMixSummaryTileAsync(userId, mixId, allCandidates, badge, lane, cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
+            var tile = await BuildMixSummaryTileAsync(userId, mixId, allCandidates, poolById, badge, lane, cfg, ct, xmasActive, debug, refresh).ConfigureAwait(false);
             if (tile is null) continue;
 
             var trackSet = new HashSet<string>(tile.TrackIds);
@@ -695,6 +696,7 @@ public sealed class RecommendationEngine
             cfg.DefaultChristmasEndDay);
         var xmasActive = IsInSeasonalWindow(now, sm, sd, em, ed, utcOffsetMinutes);
         var pool = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
+        var poolById = BuildCandidateIndex(pool);
 
         var sections = new List<MixHubSectionDto>();
 
@@ -703,7 +705,7 @@ public sealed class RecommendationEngine
             var cards = new List<MixCardDto>();
             foreach (var (mixId, badge, lane) in defs)
             {
-                var tile = await BuildMixSummaryTileAsync(userId, mixId, pool, badge, lane, cfg, ct, xmasActive).ConfigureAwait(false);
+                var tile = await BuildMixSummaryTileAsync(userId, mixId, pool, poolById, badge, lane, cfg, ct, xmasActive).ConfigureAwait(false);
                 if (tile is null) continue;
                 cards.Add(new MixCardDto
                 {
@@ -793,7 +795,8 @@ public sealed class RecommendationEngine
 
     private async Task<RecommendationMixResponse?> SelectMixAsync(
         Guid userId, string key, List<TrackCandidate> allCandidates, PluginConfiguration cfg,
-        bool refresh, bool debug, CancellationToken ct, bool xmasActive)
+        bool refresh, bool debug, CancellationToken ct, bool xmasActive,
+        IReadOnlyDictionary<Guid, TrackCandidate>? poolById = null)
     {
         var sw = Stopwatch.StartNew();
         var cacheKey = $"mix:{userId:N}:{key}";
@@ -845,6 +848,7 @@ public sealed class RecommendationEngine
         });
 
         Guid? previousFirst = null;
+        var candidateIndex = poolById ?? BuildCandidateIndex(allCandidates);
         {
             var cached = await _store.GetCacheAsync(cacheKey).ConfigureAwait(false);
             if (cached.HasValue && JanthinaStore.NowMs() - cached.Value.UpdatedAt < 15 * 60 * 1000)
@@ -853,22 +857,32 @@ public sealed class RecommendationEngine
                 if (snapshot?.Version == MixVersion && snapshot.Mix is { Items.Count: >= 10 } mix && mix.MixId == key
                     && snapshot.ChristmasActive == xmasActive && snapshot.Report?.FetchedCount == allCandidates.Count)
                 {
-                    var remaining = mix.Items.Select(i => i.Id).ToHashSet();
-                    foreach (var c in allCandidates)
+                    if (refresh)
                     {
-                        if (remaining.Contains(c.Id) && Rejection(c) is null) remaining.Remove(c.Id);
+                        previousFirst = mix.Items[0].Id;
                     }
-                    if (refresh) previousFirst = mix.Items[0].Id;
-                    else if (remaining.Count == 0)
+                    else
                     {
-                        if (debug && snapshot.Report.DroppedCandidates.Count > 0)
+                        var allStillValid = true;
+                        foreach (var item in mix.Items)
                         {
-                            var visible = allCandidates.Select(c => c.Id).ToHashSet();
-                            snapshot.Report.DroppedCandidates.RemoveAll(d => !Guid.TryParse(d.ItemId, out var id) || !visible.Contains(id));
+                            if (!candidateIndex.TryGetValue(item.Id, out var c) || Rejection(c) is not null)
+                            {
+                                allStillValid = false;
+                                break;
+                            }
                         }
-                        mix.FromCache = true;
-                        mix.Debug = debug ? snapshot.Report : null;
-                        return mix;
+
+                        if (allStillValid)
+                        {
+                            if (debug && snapshot.Report.DroppedCandidates.Count > 0)
+                            {
+                                snapshot.Report.DroppedCandidates.RemoveAll(d => !Guid.TryParse(d.ItemId, out var id) || !candidateIndex.ContainsKey(id));
+                            }
+                            mix.FromCache = true;
+                            mix.Debug = debug ? snapshot.Report : null;
+                            return mix;
+                        }
                     }
                 }
             }
@@ -924,12 +938,15 @@ public sealed class RecommendationEngine
         var genres = key is "discover" or "supermix" ? MixSelection.TopGenres(history) : [];
         var fallbackMoodMatches = new Dictionary<Guid, double>();
         var restrictToPositiveMoodMatches = false;
+        var cachedRejections = new Dictionary<Guid, string?>();
         if (useMoodMetadataFallback)
         {
             var matchedCount = 0;
             foreach (var c in allCandidates)
             {
-                if (Rejection(c) is not null) continue;
+                var rej = Rejection(c);
+                cachedRejections[c.Id] = rej;
+                if (rej is not null) continue;
                 var moodScore = ComputeMoodMetadataScore(key, c);
                 fallbackMoodMatches[c.Id] = moodScore;
                 if (moodScore > 0) matchedCount++;
@@ -940,7 +957,9 @@ public sealed class RecommendationEngine
         var filtered = new List<MixSelection.Ranked>();
         foreach (var c in allCandidates)
         {
-            var reason = Rejection(c);
+            var reason = useMoodMetadataFallback
+                ? cachedRejections.GetValueOrDefault(c.Id)
+                : Rejection(c);
             if (reason is null && audioMuseQuery is not null && !useMoodMetadataFallback && !clapIds.ContainsKey(c.Id))
             {
                 reason = "Not in mood results";
@@ -1238,6 +1257,42 @@ public sealed class RecommendationEngine
         var now = DateTime.UtcNow;
         var isHalloweenBoost = now.Month == 10 || (now.Month == 11 && now.Day == 1);
 
+        var kidsLibIds = ParseGuidSet(cfg.KidsLibraryIds);
+        var holidayLibIds = ParseGuidSet(cfg.HolidayLibraryIds);
+        var checkLibraryFolders = kidsLibIds.Count > 0 || holidayLibIds.Count > 0;
+        var parentFolderFlags = checkLibraryFolders
+            ? new Dictionary<Guid, (bool IsKids, bool IsHoliday)>()
+            : null;
+
+        Dictionary<Guid, int>? otherUserPlaysByTrack = null;
+        Dictionary<Guid, int> GetOtherUserPlays()
+        {
+            if (otherUserPlaysByTrack is not null) return otherUserPlaysByTrack;
+            otherUserPlaysByTrack = new Dictionary<Guid, int>();
+            foreach (var other in otherUsers)
+            {
+                ct.ThrowIfCancellationRequested();
+                var playedItems = _libraryManager.GetItemList(new InternalItemsQuery(other)
+                {
+                    IncludeItemTypes = [BaseItemKind.Audio],
+                    IsPlayed = true,
+                    Recursive = true
+                });
+                foreach (var playedItem in playedItems)
+                {
+                    if (playedItem is Audio playedAudio)
+                    {
+                        var count = _userDataManager.GetUserData(other, playedAudio)?.PlayCount ?? 0;
+                        if (count > 0)
+                        {
+                            otherUserPlaysByTrack[playedAudio.Id] = otherUserPlaysByTrack.GetValueOrDefault(playedAudio.Id, 0) + count;
+                        }
+                    }
+                }
+            }
+            return otherUserPlaysByTrack;
+        }
+
         var artists = new Dictionary<string, MusicArtist?>(StringComparer.OrdinalIgnoreCase);
         MusicArtist? ResolveArtist(string name)
         {
@@ -1251,45 +1306,114 @@ public sealed class RecommendationEngine
         var list = new List<TrackCandidate>(items.Count);
         foreach (var audio in items)
         {
+            ct.ThrowIfCancellationRequested();
             var ud = _userDataManager.GetUserData(user, audio);
             var plays = ud?.PlayCount ?? 0;
             var isFav = ud?.IsFavorite ?? false;
             var lastPlayed = ud?.LastPlayedDate;
-            ct.ThrowIfCancellationRequested();
             var album = audio.AlbumEntity;
-            var names = (audio.Artists ?? []).Concat(audio.AlbumArtists ?? [])
-                .Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            var credits = names.Select(ResolveArtist).OfType<MusicArtist>().ToList();
-            var artistTags = credits.SelectMany(a => a.Tags ?? [])
-                .Where(t => !string.IsNullOrWhiteSpace(t))
-                .ToList();
-            var albumInherited = (album?.Tags ?? [])
-                .Where(t => !string.IsNullOrWhiteSpace(t))
-                .ToList();
-            if (cfg.KidsLibraryIds.Length > 0 || cfg.HolidayLibraryIds.Length > 0)
+
+            List<string>? names = null;
+            foreach (var rawName in (audio.Artists ?? []).Concat(audio.AlbumArtists ?? []))
             {
-                foreach (var library in _libraryManager.GetCollectionFolders(audio))
+                if (string.IsNullOrWhiteSpace(rawName)) continue;
+                names ??= [];
+                if (!names.Contains(rawName, StringComparer.OrdinalIgnoreCase))
                 {
-                    if (cfg.KidsLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) albumInherited.Add("kids");
-                    if (cfg.HolidayLibraryIds.Any(id => Guid.TryParse(id, out var guid) && guid == library.Id)) albumInherited.Add("christmas");
+                    names.Add(rawName);
                 }
             }
+
+            List<MusicArtist>? credits = null;
+            List<string>? artistTags = null;
+            Guid? primaryArtistGuid = null;
+            if (names is not null)
+            {
+                foreach (var name in names)
+                {
+                    var resolved = ResolveArtist(name);
+                    if (resolved is null) continue;
+                    credits ??= [];
+                    credits.Add(resolved);
+                    primaryArtistGuid ??= string.Equals(name, names[0], StringComparison.OrdinalIgnoreCase)
+                        ? resolved.Id
+                        : null;
+                    if (resolved.Tags is { Length: > 0 })
+                    {
+                        foreach (var t in resolved.Tags)
+                        {
+                            if (!string.IsNullOrWhiteSpace(t))
+                            {
+                                artistTags ??= [];
+                                artistTags.Add(t);
+                            }
+                        }
+                    }
+                }
+            }
+
+            List<string>? albumInherited = null;
+            if (album?.Tags is { Length: > 0 })
+            {
+                foreach (var t in album.Tags)
+                {
+                    if (!string.IsNullOrWhiteSpace(t))
+                    {
+                        albumInherited ??= [];
+                        albumInherited.Add(t);
+                    }
+                }
+            }
+
+            if (checkLibraryFolders)
+            {
+                var parentId = audio.ParentId;
+                (bool IsKids, bool IsHoliday) flags;
+                if (parentId != Guid.Empty && parentFolderFlags!.TryGetValue(parentId, out var cachedFlags))
+                {
+                    flags = cachedFlags;
+                }
+                else
+                {
+                    var isKidsLib = false;
+                    var isHolidayLib = false;
+                    foreach (var library in _libraryManager.GetCollectionFolders(audio))
+                    {
+                        if (kidsLibIds.Contains(library.Id)) isKidsLib = true;
+                        if (holidayLibIds.Contains(library.Id)) isHolidayLib = true;
+                    }
+                    flags = (isKidsLib, isHolidayLib);
+                    if (parentId != Guid.Empty)
+                    {
+                        parentFolderFlags![parentId] = flags;
+                    }
+                }
+
+                if (flags.IsKids)
+                {
+                    albumInherited ??= [];
+                    albumInherited.Add("kids");
+                }
+                if (flags.IsHoliday)
+                {
+                    albumInherited ??= [];
+                    albumInherited.Add("christmas");
+                }
+            }
+
             var tags = ResolveTags(audio.Tags, audio.Genres, null, albumInherited,
                 cfg.KidsGenres, cfg.ChristmasGenres, cfg.HalloweenGenres, cfg.SoundtrackGenres,
                 artistTags: artistTags);
             var recency = ComputeRecencyScore(now, lastPlayed);
             var context = ComputeDayOfYearBoost(now, lastPlayed) + (isHalloweenBoost && tags.Contains("halloween") ? 0.15 : 0.0);
             var skipCount = earlySkips.GetValueOrDefault(audio.Id.ToString("N"), 0);
-            var artist = names.FirstOrDefault() ?? string.Empty;
-            var artistId = names.Count == 0 ? null : ResolveArtist(artist)?.Id;
+            var artist = names is { Count: > 0 } ? names[0] : string.Empty;
+            var artistId = primaryArtistGuid;
 
             var otherPlays = 0.0;
             if (plays == 0 && otherUsers.Count > 0)
             {
-                foreach (var other in otherUsers)
-                {
-                    otherPlays += _userDataManager.GetUserData(other, audio)?.PlayCount ?? 0;
-                }
+                otherPlays = GetOtherUserPlays().GetValueOrDefault(audio.Id, 0);
             }
 
             list.Add(new TrackCandidate(
@@ -1311,7 +1435,7 @@ public sealed class RecommendationEngine
                 HouseholdOtherUserPlays: otherPlays,
                 Recency: recency,
                 Context: Math.Clamp(context, 0.0, 1.0),
-                ArtistIds: credits.Select(a => a.Id).Distinct().ToArray()));
+                ArtistIds: credits is null ? [] : credits.Select(a => a.Id).Distinct().ToArray()));
         }
 
         var normalized = NormalizeAffinityByLane(list);
@@ -1321,6 +1445,29 @@ public sealed class RecommendationEngine
         }
 
         return list;
+    }
+
+    private static HashSet<Guid> ParseGuidSet(string[] ids)
+    {
+        var set = new HashSet<Guid>();
+        foreach (var raw in ids)
+        {
+            if (Guid.TryParse(raw, out var guid) && guid != Guid.Empty)
+            {
+                set.Add(guid);
+            }
+        }
+        return set;
+    }
+
+    private static Dictionary<Guid, TrackCandidate> BuildCandidateIndex(IReadOnlyList<TrackCandidate> pool)
+    {
+        var byId = new Dictionary<Guid, TrackCandidate>(pool.Count);
+        foreach (var t in pool)
+        {
+            byId.TryAdd(t.Id, t);
+        }
+        return byId;
     }
 
     private static double ComputeRecencyScore(DateTime nowUtc, DateTime? lastPlayedUtc)
@@ -1337,6 +1484,7 @@ public sealed class RecommendationEngine
         Guid userId,
         string mixId,
         List<TrackCandidate> pool,
+        IReadOnlyDictionary<Guid, TrackCandidate> poolById,
         string badge,
         string lane,
         PluginConfiguration cfg,
@@ -1345,11 +1493,17 @@ public sealed class RecommendationEngine
         bool debug = false,
         bool refresh = false)
     {
-        var mix = await SelectMixAsync(userId, mixId, pool, cfg, refresh, debug, ct, xmasActive).ConfigureAwait(false);
+        var mix = await SelectMixAsync(userId, mixId, pool, cfg, refresh, debug, ct, xmasActive, poolById).ConfigureAwait(false);
         if (mix is null) return null;
-        var ids = mix.Items.Select(t => t.Id).ToHashSet();
-        var byId = pool.Where(t => ids.Contains(t.Id)).ToDictionary(t => t.Id);
-        return MakeMixTile(mixId, mix.Name, badge, lane, mix.Items.Select(t => byId[t.Id]).ToList());
+        var resolved = new List<TrackCandidate>(mix.Items.Count);
+        foreach (var item in mix.Items)
+        {
+            if (poolById.TryGetValue(item.Id, out var candidate))
+            {
+                resolved.Add(candidate);
+            }
+        }
+        return MakeMixTile(mixId, mix.Name, badge, lane, resolved);
     }
 
     private static SpeedDialTileDto MakeMixTile(
