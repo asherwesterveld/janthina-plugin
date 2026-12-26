@@ -1,7 +1,7 @@
 ---
 name: "Janthina"
 guid: "7a9b4c2e-8f1d-4e5a-9b3c-6d2f1a8e4c70"
-version: "0.2.0.0"
+version: "0.2.1"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 owner: "janthina"
@@ -12,6 +12,7 @@ imagePath: "thumb.png"
 artifacts:
   - "Jellyfin.Plugin.Janthina.dll"
 changelog: |
+  - 0.2.1: Fix DLL assembly version matching build.yaml and bundle 16:9 full Janthina logo thumb
   - 0.2.0.0: Public beta v0.2 — split tag inheritance, admin config API, feature-flag enforcement, SQLite maintenance task, NuGet NU1903 fix, shared Dart/C# contract fixtures, and auth test suite
   - 0.1.8.0: Added December-only Christmas Mix endpoint and catalog card
   - 0.1.7.0: Deduplicated mix preview covers by album title and padded artist/genre/decade collages to 4 covers
