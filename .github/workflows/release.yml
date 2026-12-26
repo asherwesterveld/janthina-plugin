@@ -70,4 +70,5 @@ jobs:
           files: |
             ${{ steps.pkg.outputs.zip_name }}
             manifest-entry.json
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
