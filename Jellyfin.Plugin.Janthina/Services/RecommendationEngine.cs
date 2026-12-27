@@ -47,8 +47,55 @@ public sealed class RecommendationEngine
         double Context = 0.0,
         Guid[]? ArtistIds = null);
 
-    private static readonly ConcurrentDictionary<string, SpeedDialResponse> _nextSpeedDialCache = new();
+    internal const int MaxSpeedDialCacheEntries = 32;
+    internal static readonly TimeSpan SpeedDialCacheTtl = TimeSpan.FromMinutes(15);
+    private static readonly ConcurrentDictionary<string, (SpeedDialResponse Response, DateTime CachedAtUtc)> _nextSpeedDialCache = new();
     private static readonly ConcurrentDictionary<string, byte> _prewarmInFlight = new();
+    private static readonly SemaphoreSlim _prewarmConcurrency = new(2, 2);
+
+    /// <summary>
+    /// Normalizes a mood query to one of the supported presets so arbitrary
+    /// query strings cannot create unbounded Speed Dial cache keys.
+    /// </summary>
+    public static string? NormalizeMood(string? mood)
+    {
+        if (string.IsNullOrWhiteSpace(mood)) return null;
+        var trimmed = mood.Trim().ToLowerInvariant();
+        return MoodQueries.ContainsKey(trimmed) || trimmed is "kids" or "christmas"
+            ? trimmed
+            : null;
+    }
+
+    internal static void ResetSpeedDialPrewarmCacheForTesting()
+    {
+        _nextSpeedDialCache.Clear();
+        _prewarmInFlight.Clear();
+    }
+
+    internal static int SpeedDialPrewarmCacheCount => _nextSpeedDialCache.Count;
+
+    private static void StoreSpeedDialPrewarm(string cacheKey, SpeedDialResponse response, DateTime nowUtc)
+    {
+        foreach (var kv in _nextSpeedDialCache)
+        {
+            if (nowUtc - kv.Value.CachedAtUtc > SpeedDialCacheTtl)
+            {
+                _nextSpeedDialCache.TryRemove(kv.Key, out _);
+            }
+        }
+        while (_nextSpeedDialCache.Count >= MaxSpeedDialCacheEntries)
+        {
+            var oldestKey = _nextSpeedDialCache
+                .OrderBy(kv => kv.Value.CachedAtUtc)
+                .Select(kv => (string?)kv.Key)
+                .FirstOrDefault();
+            if (oldestKey is null || !_nextSpeedDialCache.TryRemove(oldestKey, out _))
+            {
+                break;
+            }
+        }
+        _nextSpeedDialCache[cacheKey] = (response, nowUtc);
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -456,13 +503,25 @@ public sealed class RecommendationEngine
             cfg.DefaultChristmasEndDay);
         var xmasActive = IsInSeasonalWindow(now, sm, sd, em, ed, utcOffsetMinutes);
         var kidsQuota = Math.Clamp(kidsQuotaOverride ?? cfg.DefaultKidsSpeedDialQuota, 0, 4);
-        var normMood = string.IsNullOrWhiteSpace(mood) ? null : mood.Trim().ToLowerInvariant();
+        var normMood = NormalizeMood(mood);
         var cacheKey = $"speeddial:{userId:N}:{normMood ?? "all"}:{kidsQuota}:{(xmasActive ? 1 : 0)}";
 
         void TriggerNextPrewarm()
         {
-            if (debug || _nextSpeedDialCache.ContainsKey(cacheKey) || !_prewarmInFlight.TryAdd(cacheKey, 0))
+            if (debug) return;
+            if (_nextSpeedDialCache.TryGetValue(cacheKey, out var cached) &&
+                DateTime.UtcNow - cached.CachedAtUtc <= SpeedDialCacheTtl)
             {
+                return;
+            }
+            if (!_prewarmConcurrency.Wait(0))
+            {
+                // Skip speculative background work when busy.
+                return;
+            }
+            if (!_prewarmInFlight.TryAdd(cacheKey, 0))
+            {
+                _prewarmConcurrency.Release();
                 return;
             }
             _ = Task.Run(async () =>
@@ -471,7 +530,7 @@ public sealed class RecommendationEngine
                 {
                     var next = await BuildSpeedDialCoreAsync(
                         userId, normMood, kidsQuota, xmasActive, debug: false, refresh: true, CancellationToken.None, cacheKey).ConfigureAwait(false);
-                    _nextSpeedDialCache[cacheKey] = next;
+                    StoreSpeedDialPrewarm(cacheKey, next, DateTime.UtcNow);
                 }
                 catch
                 {
@@ -480,14 +539,18 @@ public sealed class RecommendationEngine
                 finally
                 {
                     _prewarmInFlight.TryRemove(cacheKey, out _);
+                    _prewarmConcurrency.Release();
                 }
             });
         }
 
         if (!debug && refresh && _nextSpeedDialCache.TryRemove(cacheKey, out var nextReady))
         {
-            TriggerNextPrewarm();
-            return nextReady;
+            if (DateTime.UtcNow - nextReady.CachedAtUtc <= SpeedDialCacheTtl)
+            {
+                TriggerNextPrewarm();
+                return nextReady.Response;
+            }
         }
 
         var response = await BuildSpeedDialCoreAsync(
@@ -676,7 +739,6 @@ public sealed class RecommendationEngine
                 : null
         };
 
-        if (!debug) await _store.SetCacheAsync(cacheKey, JsonSerializer.Serialize(response, JsonOptions)).ConfigureAwait(false);
         return response;
     }
 
