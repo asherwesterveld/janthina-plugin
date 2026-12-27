@@ -49,9 +49,25 @@ jobs:
           cp Jellyfin.Plugin.Janthina/bin/Release/net10.0/Jellyfin.Plugin.Janthina.dll dist/
           cp Jellyfin.Plugin.Janthina/thumb.png dist/
           cp build.yaml dist/
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat > dist/meta.json <<EOF
+          {
+            "category": "Music",
+            "description": "Companion plugin for Janthina: per-user podcast sync, smart mixes, preferences sync, and media requests.",
+            "guid": "7a9b4c2e-8f1d-4e5a-9b3c-6d2f1a8e4c70",
+            "imagePath": "thumb.png",
+            "name": "Janthina",
+            "overview": "Adds cross-device RSS podcast sync, smart recommendation mixes, preference syncing, and media requests to Jellyfin for the Janthina client.",
+            "owner": "asherwesterveld",
+            "targetAbi": "${TARGET_ABI}",
+            "timestamp": "${TIMESTAMP}",
+            "version": "${VERSION}",
+            "status": "Active",
+            "autoUpdate": true
+          }
+          EOF
           (cd dist && zip -r "../${ZIP_NAME}" .)
           CHECKSUM=$(md5sum "${ZIP_NAME}" | awk '{print $1}')
-          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           cat > manifest-entry.json <<EOF
           {
             "version": "${VERSION}",
