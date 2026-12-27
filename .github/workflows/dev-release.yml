@@ -1,0 +1,100 @@
+name: Dev Plugin Pre-release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dev
+
+permissions:
+  contents: write
+
+jobs:
+  dev-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Compute dev version
+        id: ver
+        run: |
+          BASE_VER=$(grep '^version:' build.yaml | head -n1 | sed 's/version: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]' | cut -d. -f1-3)
+          TARGET_ABI=$(grep '^targetAbi:' build.yaml | head -n1 | sed 's/targetAbi: *"\?\([^"]*\)"\?/\1/' | tr -d '[:space:]')
+          DEV_VER="${BASE_VER}.${{ github.run_number }}"
+          echo "version=${DEV_VER}" >> "$GITHUB_OUTPUT"
+          echo "target_abi=${TARGET_ABI}" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: dotnet test -c Release -p:Version="${{ steps.ver.outputs.version }}"
+
+      - name: Build
+        run: dotnet build -c Release --no-restore -p:Version="${{ steps.ver.outputs.version }}"
+
+      - name: Package rolling dev ZIP & manifest
+        id: pkg
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          TARGET_ABI="${{ steps.ver.outputs.target_abi }}"
+          ZIP_NAME="Janthina_dev.zip"
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          mkdir -p dist
+          cp Jellyfin.Plugin.Janthina/bin/Release/net10.0/Jellyfin.Plugin.Janthina.dll dist/
+          cp Jellyfin.Plugin.Janthina/thumb.png dist/
+          cp build.yaml dist/
+          cat > dist/meta.json <<EOF
+          {
+            "category": "Music",
+            "description": "Companion plugin for Janthina (dev channel): rolling builds from the dev branch.",
+            "guid": "7a9b4c2e-8f1d-4e5a-9b3c-6d2f1a8e4c70",
+            "imagePath": "thumb.png",
+            "name": "Janthina",
+            "overview": "Adds cross-device RSS podcast sync, smart recommendation mixes, preference syncing, and media requests to Jellyfin for the Janthina client.",
+            "owner": "asherwesterveld",
+            "targetAbi": "${TARGET_ABI}",
+            "timestamp": "${TIMESTAMP}",
+            "version": "${VERSION}",
+            "status": "Active",
+            "autoUpdate": true
+          }
+          EOF
+          (cd dist && zip -r "../${ZIP_NAME}" .)
+          CHECKSUM=$(md5sum "${ZIP_NAME}" | awk '{print $1}')
+          cat > manifest-entry-dev.json <<EOF
+          {
+            "version": "${VERSION}",
+            "changelog": "Rolling dev build from commit ${GITHUB_SHA::7}",
+            "targetAbi": "${TARGET_ABI}",
+            "sourceUrl": "https://github.com/${{ github.repository }}/releases/download/dev-latest/${ZIP_NAME}",
+            "checksum": "${CHECKSUM}",
+            "timestamp": "${TIMESTAMP}"
+          }
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janthina-plugin-dev
+          path: |
+            Janthina_dev.zip
+            manifest-entry-dev.json
+
+      - name: Update rolling dev-latest GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: dev-latest
+          name: "Janthina Plugin (dev-latest)"
+          prerelease: true
+          make_latest: false
+          files: |
+            Janthina_dev.zip
+            manifest-entry-dev.json
+          body: "Rolling dev build `${{ steps.ver.outputs.version }}` from `${{ github.sha }}`."
