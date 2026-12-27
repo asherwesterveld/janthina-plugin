@@ -1333,6 +1333,46 @@ public sealed class JanthinaStore : IDisposable
         return counts;
     }
 
+    public async Task<(int TotalPlays, long EarliestEventMs, Dictionary<string, int> TrackPlays)>
+        GetListeningStatsEventsAsync(Guid userId, long sinceMs, CancellationToken ct = default)
+    {
+        var total = 0;
+        long earliest = 0;
+        var trackPlays = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT item_id, COUNT(*), MIN(created_at)
+                FROM telemetry_events
+                WHERE user_id = $uid
+                  AND event_type IN ('play_start', 'play_complete', 'track_play')
+                  AND item_id IS NOT NULL
+                  AND created_at >= $since
+                GROUP BY item_id;
+                """;
+            cmd.Parameters.AddWithValue("$uid", userId.ToString("D"));
+            cmd.Parameters.AddWithValue("$since", sinceMs);
+            await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var id = reader.GetString(0);
+                var count = reader.GetInt32(1);
+                var minTs = reader.IsDBNull(2) ? 0L : reader.GetInt64(2);
+                trackPlays[id] = count;
+                total += count;
+                if (minTs > 0 && (earliest == 0 || minTs < earliest))
+                {
+                    earliest = minTs;
+                }
+            }
+        }
+
+        return (total, earliest, trackPlays);
+    }
+
     public async Task<(string PayloadJson, long UpdatedAt)?> GetCacheAsync(string cacheKey)
     {
         await using var conn = new SqliteConnection(_connectionString);

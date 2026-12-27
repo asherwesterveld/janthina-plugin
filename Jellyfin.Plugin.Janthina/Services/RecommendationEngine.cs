@@ -802,6 +802,7 @@ public sealed class RecommendationEngine
             ("supermix", "MIX", "adult"),
             ("discover", "MIX", "adult"),
             ("forgotten-favorites", "MIX", "adult"),
+            ("rediscovery", "MIX", "adult"),
             ("recently-added", "MIX", "adult"),
             ("deep-cuts", "MIX", "adult"),
             ("on-repeat", "MIX", "adult")
@@ -838,7 +839,10 @@ public sealed class RecommendationEngine
         bool debug,
         CancellationToken ct = default,
         string? christmasWindow = null,
-        int utcOffsetMinutes = 0)
+        int utcOffsetMinutes = 0,
+        string? bias = null,
+        IReadOnlyCollection<string>? sessionSkipIds = null,
+        IReadOnlyCollection<string>? sessionSaveIds = null)
     {
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var pool = await LoadUserCandidatesAsync(userId, cfg, ct).ConfigureAwait(false);
@@ -847,7 +851,51 @@ public sealed class RecommendationEngine
         var active = IsInSeasonalWindow(DateTime.UtcNow, sm, sd, em, ed, utcOffsetMinutes);
         // Explicitly seeded radio is the only off-season recommendation exception.
         if (!active && mixId.Trim().Contains("christmas", StringComparison.OrdinalIgnoreCase)) return null;
-        return await SelectMixAsync(userId, mixId.Trim().ToLowerInvariant(), pool, cfg, refresh, debug, ct, active).ConfigureAwait(false);
+        return await SelectMixAsync(
+            userId,
+            mixId.Trim().ToLowerInvariant(),
+            pool,
+            cfg,
+            refresh,
+            debug,
+            ct,
+            active,
+            bias: bias,
+            sessionSkipIds: sessionSkipIds,
+            sessionSaveIds: sessionSaveIds).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Normalizes a mix bias preset to `familiar`, `balanced`, or `explore`.
+    /// </summary>
+    public static string NormalizeBias(string? bias) => bias?.Trim().ToLowerInvariant() switch
+    {
+        "familiar" => "familiar",
+        "explore" => "explore",
+        _ => "balanced"
+    };
+
+    public static double ApplyBiasAndSessionScore(
+        double baseScore,
+        double affinity,
+        int plays,
+        bool isFavorite,
+        string normalizedBias,
+        bool skippedThisSession,
+        bool savedThisSession)
+    {
+        var score = baseScore;
+        if (normalizedBias == "familiar")
+        {
+            score += (isFavorite ? 0.30 : 0.0) + Math.Min(0.45, plays * 0.05) + (0.20 * affinity);
+        }
+        else if (normalizedBias == "explore")
+        {
+            score += (plays == 0 ? 0.45 : plays <= 2 ? 0.20 : -Math.Min(0.35, plays * 0.03)) - (0.15 * affinity);
+        }
+        if (skippedThisSession) score -= 0.75;
+        if (savedThisSession) score += 0.40;
+        return score;
     }
 
     // A card and playback share one selection. Keep its explanation separate from the public response.
@@ -858,8 +906,18 @@ public sealed class RecommendationEngine
     private async Task<RecommendationMixResponse?> SelectMixAsync(
         Guid userId, string key, List<TrackCandidate> allCandidates, PluginConfiguration cfg,
         bool refresh, bool debug, CancellationToken ct, bool xmasActive,
-        IReadOnlyDictionary<Guid, TrackCandidate>? poolById = null)
+        IReadOnlyDictionary<Guid, TrackCandidate>? poolById = null,
+        string? bias = null,
+        IReadOnlyCollection<string>? sessionSkipIds = null,
+        IReadOnlyCollection<string>? sessionSaveIds = null)
     {
+        var normBias = NormalizeBias(bias);
+        var skipSet = sessionSkipIds is { Count: > 0 }
+            ? new HashSet<string>(sessionSkipIds, StringComparer.OrdinalIgnoreCase)
+            : null;
+        var saveSet = sessionSaveIds is { Count: > 0 }
+            ? new HashSet<string>(sessionSaveIds, StringComparer.OrdinalIgnoreCase)
+            : null;
         var sw = Stopwatch.StartNew();
         var cacheKey = $"mix:{userId:N}:{key}";
         var now = DateTime.UtcNow;
@@ -899,6 +957,8 @@ public sealed class RecommendationEngine
         {
             "forgotten-favorites" when !c.IsFavorite && c.Plays < 8 => "Not a favorite or frequent play",
             "forgotten-favorites" when c.LastPlayedUtc > now.AddDays(-60) => "Played in the last 60 days",
+            "rediscovery" when !c.IsFavorite && c.Plays < 3 => "Not a favorite or repeated play",
+            "rediscovery" when c.LastPlayedUtc > now.AddDays(-45) => "Played in the last 45 days",
             "recently-added" when c.DateCreated < now.AddDays(-30) || c.DateCreated > now => "Outside last 30 days",
             "recently-added" when c.Plays > 3 => "More than three plays",
             "deep-cuts" or "discover" when c.Plays > 1 => "More than one play",
@@ -1043,6 +1103,7 @@ public sealed class RecommendationEngine
             var (score, slice) = key switch
             {
                 "forgotten-favorites" => (c.Affinity, "Rediscovery"),
+                "rediscovery" => ((c.IsFavorite ? 0.5 : 0) + Math.Min(0.5, c.Plays * 0.05), "Rediscovery"),
                 "recently-added" => (1 - (now - c.DateCreated).TotalDays / 30, "Recently Added"),
                 "deep-cuts" => (0.7 * Math.Min(1, OtherPlays(c) / 5.0) + (c.Plays == 0 ? 0.3 : 0), "Deep Cut"),
                 "discover" => ((c.Genres.Any(genres.Contains) ? 0.5 : 0) + (OtherPlays(c) == 0 ? 0.3 : 0)
@@ -1060,14 +1121,24 @@ public sealed class RecommendationEngine
                     moodMatch > 0 ? "Mood Match" : "Discovery"),
                 _ => (0.45 * clap + 0.45 * c.Affinity - (recent ? 0.1 : 0), c.Affinity > 0.2 ? "Core" : "Discovery")
             };
-            filtered.Add(new(track, score, slice));
+            var idStr = c.Id.ToString("N");
+            var adjustedScore = ApplyBiasAndSessionScore(
+                score,
+                c.Affinity,
+                c.Plays,
+                c.IsFavorite,
+                normBias,
+                skipSet?.Contains(idStr) == true,
+                saveSet?.Contains(idStr) == true);
+            filtered.Add(new(track, adjustedScore, slice));
         }
 
         // An explicit refresh rotates a tied opener; enumeration order never breaks ties.
         var ranked = filtered.OrderByDescending(x => x.Score).ThenBy(x => x.Track.Id == previousFirst)
             .ThenBy(x => x.Track.Id).ToList();
         var picks = MixSelection.Pick(ranked, audioMuseQuery is not null, key == "supermix");
-        if (picks.Count < 10) return null;
+        var minPicks = key == "rediscovery" ? 8 : 10;
+        if (picks.Count < minPicks) return null;
         var selected = picks.Select(r => r.Track).ToList();
         var selectedIds = selected.Select(t => t.Id).ToHashSet();
         foreach (var row in ranked)
@@ -1615,6 +1686,7 @@ public sealed class RecommendationEngine
         "supermix" => "My Mix",
         "discover" => "Discover Mix",
         "forgotten-favorites" => "Forgotten Favorites",
+        "rediscovery" => "Rediscovery Mix",
         "recently-added" => "Recently Added",
         "deep-cuts" => "Deep Cuts",
         "on-repeat" => "On Repeat",

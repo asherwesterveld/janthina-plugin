@@ -132,7 +132,9 @@ public class JanthinaController : ControllerBase
                 SmartMixes = cfg?.EnableSmartMixes ?? true,
                 PreferencesSync = cfg?.EnablePreferencesSync ?? true,
                 MediaRequests = cfg?.EnableMediaRequests ?? true,
-                AudioMuse = !string.IsNullOrWhiteSpace(cfg?.AudioMuseBaseUrl)
+                AudioMuse = !string.IsNullOrWhiteSpace(cfg?.AudioMuseBaseUrl),
+                MixBias = cfg?.EnableSmartMixes ?? true,
+                ListeningStats = true
             }
         });
     }
@@ -1375,6 +1377,9 @@ public class JanthinaController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] bool debug = false,
         [FromQuery] int utcOffsetMinutes = 0,
+        [FromQuery] string? bias = null,
+        [FromQuery] string? skipIds = null,
+        [FromQuery] string? saveIds = null,
         CancellationToken cancellationToken = default)
     {
         if (!TryResolveMixContext(out var userId, out _, out var errorResult, requireUser: false))
@@ -1382,8 +1387,25 @@ public class JanthinaController : ControllerBase
             return errorResult!;
         }
 
+        static string[]? ParseCsvIds(string? raw) =>
+            string.IsNullOrWhiteSpace(raw)
+                ? null
+                : raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Take(50)
+                    .ToArray();
+
         var response = await _recommendations
-            .BuildMixAsync(userId, mixId, refresh, debug, cancellationToken, christmasWindow, utcOffsetMinutes)
+            .BuildMixAsync(
+                userId,
+                mixId,
+                refresh,
+                debug,
+                cancellationToken,
+                christmasWindow,
+                utcOffsetMinutes,
+                bias: bias,
+                sessionSkipIds: ParseCsvIds(skipIds),
+                sessionSaveIds: ParseCsvIds(saveIds))
             .ConfigureAwait(false);
         if (response is null)
         {
@@ -1391,6 +1413,77 @@ public class JanthinaController : ControllerBase
         }
 
         return Ok(response);
+    }
+
+    [HttpGet("Stats")]
+    public async Task<ActionResult<ListeningStatsResponse>> GetListeningStats(
+        [FromQuery] string? period = "month",
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryGetUserId(out var userId))
+        {
+            return Unauthorized();
+        }
+
+        var nowUtc = DateTime.UtcNow;
+        var normPeriod = period?.Trim().ToLowerInvariant() switch
+        {
+            "year" => "year",
+            "all" => "all",
+            _ => "month"
+        };
+        var periodStartUtc = normPeriod switch
+        {
+            "year" => nowUtc.AddDays(-365),
+            "all" => DateTime.UnixEpoch,
+            _ => nowUtc.AddDays(-30)
+        };
+        var sinceMs = new DateTimeOffset(periodStartUtc).ToUnixTimeMilliseconds();
+        var (totalPlays, earliestMs, trackPlays) = await _store
+            .GetListeningStatsEventsAsync(userId, sinceMs, cancellationToken)
+            .ConfigureAwait(false);
+
+        var topTracks = new List<ListeningStatEntryDto>();
+        var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (itemId, count) in trackPlays.OrderByDescending(kv => kv.Value).Take(50))
+        {
+            var title = itemId;
+            var artist = string.Empty;
+            if (Guid.TryParse(itemId, out var guid) && _libraryManager.GetItemById(guid) is BaseItem item)
+            {
+                title = item.Name ?? itemId;
+                if (item is Audio audio && audio.Artists is { Count: > 0 })
+                {
+                    artist = audio.Artists[0];
+                }
+            }
+            if (topTracks.Count < 10)
+            {
+                topTracks.Add(new ListeningStatEntryDto { Id = itemId, Name = title, Plays = count });
+            }
+            if (!string.IsNullOrWhiteSpace(artist))
+            {
+                artistCounts[artist] = artistCounts.GetValueOrDefault(artist) + count;
+            }
+        }
+
+        var topArtists = artistCounts
+            .OrderByDescending(kv => kv.Value)
+            .Take(10)
+            .Select(kv => new ListeningStatEntryDto { Id = kv.Key, Name = kv.Key, Plays = kv.Value })
+            .ToList();
+
+        return Ok(new ListeningStatsResponse
+        {
+            Period = normPeriod,
+            PeriodStartMs = sinceMs,
+            EarliestEventMs = earliestMs,
+            IsPartialPeriod = normPeriod != "all" && (earliestMs == 0 || earliestMs > sinceMs + 86_400_000L),
+            TotalPlays = totalPlays,
+            EstimatedMinutes = (int)Math.Round(totalPlays * 3.5),
+            TopTracks = topTracks,
+            TopArtists = topArtists
+        });
     }
 
     [HttpPost("Recommendations/Radio")]

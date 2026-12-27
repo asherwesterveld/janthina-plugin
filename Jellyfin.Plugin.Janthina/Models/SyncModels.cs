@@ -7,6 +7,27 @@ public sealed class FeatureFlags
     public bool PreferencesSync { get; set; } = true;
     public bool MediaRequests { get; set; } = true;
     public bool AudioMuse { get; set; }
+    public bool MixBias { get; set; } = true;
+    public bool ListeningStats { get; set; } = true;
+}
+
+public sealed class ListeningStatEntryDto
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public int Plays { get; set; }
+}
+
+public sealed class ListeningStatsResponse
+{
+    public string Period { get; set; } = "month";
+    public long PeriodStartMs { get; set; }
+    public long EarliestEventMs { get; set; }
+    public bool IsPartialPeriod { get; set; }
+    public int TotalPlays { get; set; }
+    public int EstimatedMinutes { get; set; }
+    public List<ListeningStatEntryDto> TopTracks { get; set; } = [];
+    public List<ListeningStatEntryDto> TopArtists { get; set; } = [];
 }
 
 public sealed class CapabilitiesResponse
