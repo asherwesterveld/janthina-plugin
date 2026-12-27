@@ -69,15 +69,40 @@ jobs:
           EOF
           (cd dist && zip -r "../${ZIP_NAME}" .)
           CHECKSUM=$(md5sum "${ZIP_NAME}" | awk '{print $1}')
+          SOURCE_URL="https://github.com/${{ github.repository }}/releases/download/dev-latest/${ZIP_NAME}"
+          CHANGELOG="Rolling dev build from commit ${GITHUB_SHA::7}"
           cat > manifest-entry-dev.json <<EOF
           {
             "version": "${VERSION}",
-            "changelog": "Rolling dev build from commit ${GITHUB_SHA::7}",
+            "changelog": "${CHANGELOG}",
             "targetAbi": "${TARGET_ABI}",
-            "sourceUrl": "https://github.com/${{ github.repository }}/releases/download/dev-latest/${ZIP_NAME}",
+            "sourceUrl": "${SOURCE_URL}",
             "checksum": "${CHECKSUM}",
             "timestamp": "${TIMESTAMP}"
           }
+          EOF
+          cat > plugin-manifest-dev.json <<EOF
+          [
+            {
+              "guid": "7a9b4c2e-8f1d-4e5a-9b3c-6d2f1a8e4c70",
+              "name": "Janthina",
+              "description": "Companion plugin for Janthina (dev channel): rolling builds from the dev branch.",
+              "overview": "Adds cross-device RSS podcast sync, smart recommendation mixes, preference syncing, and media requests to Jellyfin for the Janthina client.",
+              "owner": "asherwesterveld",
+              "category": "Music",
+              "imageUrl": "https://janthina.app/assets/janthina_plugin_banner.png",
+              "versions": [
+                {
+                  "version": "${VERSION}",
+                  "changelog": "${CHANGELOG}",
+                  "targetAbi": "${TARGET_ABI}",
+                  "sourceUrl": "${SOURCE_URL}",
+                  "checksum": "${CHECKSUM}",
+                  "timestamp": "${TIMESTAMP}"
+                }
+              ]
+            }
+          ]
           EOF
 
       - uses: actions/upload-artifact@v4
@@ -86,6 +111,7 @@ jobs:
           path: |
             Janthina_dev.zip
             manifest-entry-dev.json
+            plugin-manifest-dev.json
 
       - name: Update rolling dev-latest GitHub Pre-release
         uses: softprops/action-gh-release@v2
@@ -97,4 +123,5 @@ jobs:
           files: |
             Janthina_dev.zip
             manifest-entry-dev.json
+            plugin-manifest-dev.json
           body: "Rolling dev build `${{ steps.ver.outputs.version }}` from `${{ github.sha }}`."
