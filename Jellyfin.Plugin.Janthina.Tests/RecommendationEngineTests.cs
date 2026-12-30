@@ -111,6 +111,57 @@ public class RecommendationEngineTests
     }
 
     [Theory]
+    [InlineData("The Twelve Days of Christmas", null, "Kids")]
+    [InlineData("I Must Stop Christmas", null, "Soundtrack")]
+    [InlineData("Have Yourself a Merry Little Christmas", null, "Pop")]
+    [InlineData("What Christmas Means to Me", null, "Pop")]
+    [InlineData("You're a Mean One, Mr. Grinch", null, "Soundtrack")]
+    [InlineData("Intro", "A Christmas Carol", "Power Metal")]
+    public void ResolveTags_DetectsChristmasByTitleOrAlbumTitle(string title, string? albumTitle, string genre)
+    {
+        var tags = RecommendationEngine.ResolveTags(
+            itemTags: null,
+            itemGenres: [genre],
+            libraryId: null,
+            inheritedTags: null,
+            title: title,
+            albumTitle: albumTitle);
+        Assert.Contains("christmas", tags);
+    }
+
+    [Fact]
+    public void ResolveTags_PropagatesAlbumChristmasGenre_RespectsOptOut_AndSkipsRegularTracks()
+    {
+        var fromAlbumGenre = RecommendationEngine.ResolveTags(
+            itemTags: null,
+            itemGenres: ["Power Metal"],
+            libraryId: null,
+            inheritedTags: null,
+            albumGenres: ["Christmas"],
+            title: "Power Train");
+        Assert.Contains("christmas", fromAlbumGenre);
+
+        var optedOut = RecommendationEngine.ResolveTags(
+            itemTags: ["janthina:not-christmas"],
+            itemGenres: ["Pop"],
+            libraryId: null,
+            inheritedTags: null,
+            title: "Christmas Wish");
+        Assert.DoesNotContain("christmas", optedOut);
+
+        foreach (var regular in new[] { "Reborn", "Code of Life", "Power Train" })
+        {
+            var tags = RecommendationEngine.ResolveTags(
+                itemTags: null,
+                itemGenres: ["Symphonic Metal"],
+                libraryId: null,
+                inheritedTags: null,
+                title: regular);
+            Assert.DoesNotContain("christmas", tags);
+        }
+    }
+
+    [Theory]
     [InlineData(11, 24, 18, 30, 330, 12, 26, true)] // Local midnight starts the window.
     [InlineData(11, 25, 0, 30, -60, 12, 26, false)]
     [InlineData(1, 7, 4, 59, -300, 1, 6, true)] // Still Jan 6 in a wrapping window.

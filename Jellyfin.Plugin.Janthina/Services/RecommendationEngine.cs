@@ -194,6 +194,10 @@ public sealed class RecommendationEngine
     /// 4) Inherited Artist/Album tags
     /// Defaults to implicit `adult` if `kids` is absent.
     /// </summary>
+    private static readonly System.Text.RegularExpressions.Regex ChristmasTitlePattern = new(
+        @"\b(christmas|xmas|x-mas|yuletide|grinch|santa\s+claus|jingle\s+bells?|silent\s+night|o\s+holy\s+night|frosty\s+the\s+snowman|rudolph|deck\s+the\s+halls|feliz\s+navidad|sleigh\s+ride|winter\s+wonderland|hark!?\s+the\s+herald|little\s+drummer\s+boy|away\s+in\s+a\s+manger|god\s+rest\s+ye|we\s+wish\s+you\s+a\s+merry|let\s+it\s+snow|silver\s+bells|carol\s+of\s+the\s+bells|holly\s+jolly|mistletoe)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
     public static HashSet<string> ResolveTags(
         IEnumerable<string>? itemTags,
         IEnumerable<string>? itemGenres,
@@ -205,7 +209,10 @@ public sealed class RecommendationEngine
         string[]? soundtrackGenres = null,
         string[]? kidsLibraryIds = null,
         string[]? holidayLibraryIds = null,
-        IEnumerable<string>? artistTags = null)
+        IEnumerable<string>? artistTags = null,
+        IEnumerable<string>? albumGenres = null,
+        string? title = null,
+        string? albumTitle = null)
     {
         var tags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -274,8 +281,22 @@ public sealed class RecommendationEngine
             }
         }
 
+        if (albumGenres is not null)
+        {
+            foreach (var g in albumGenres)
+            {
+                if (string.IsNullOrWhiteSpace(g)) continue;
+                var gt = g.Trim();
+                if (effKidsGenres.Any(k => string.Equals(k, gt, StringComparison.OrdinalIgnoreCase))) tags.Add("kids");
+                if (effXmasGenres.Any(k => string.Equals(k, gt, StringComparison.OrdinalIgnoreCase))) tags.Add("christmas");
+                if (effHalloGenres.Any(k => string.Equals(k, gt, StringComparison.OrdinalIgnoreCase))) tags.Add("halloween");
+                if (effOstGenres.Any(k => string.Equals(k, gt, StringComparison.OrdinalIgnoreCase))) tags.Add("soundtrack");
+            }
+        }
+
         // Tier 1: Explicit item tag overrides
         var hasExplicitAdult = false;
+        var hasExplicitNotChristmas = false;
         if (itemTags is not null)
         {
             foreach (var raw in itemTags)
@@ -287,6 +308,11 @@ public sealed class RecommendationEngine
                     hasExplicitAdult = true;
                     tags.Add("adult");
                 }
+                else if (t == "janthina:not-christmas")
+                {
+                    hasExplicitNotChristmas = true;
+                    tags.Remove("christmas");
+                }
                 else if (t.StartsWith("janthina:", StringComparison.Ordinal))
                 {
                     var label = t["janthina:".Length..].Trim();
@@ -295,12 +321,29 @@ public sealed class RecommendationEngine
                         tags.Add(label);
                     }
                 }
+                else if (t is "christmas" or "xmas" or "holiday")
+                {
+                    tags.Add("christmas");
+                }
+            }
+        }
+
+        if (!hasExplicitNotChristmas && !tags.Contains("christmas"))
+        {
+            if ((!string.IsNullOrWhiteSpace(title) && ChristmasTitlePattern.IsMatch(title))
+                || (!string.IsNullOrWhiteSpace(albumTitle) && ChristmasTitlePattern.IsMatch(albumTitle)))
+            {
+                tags.Add("christmas");
             }
         }
 
         if (hasExplicitAdult)
         {
             tags.Remove("kids");
+        }
+        if (hasExplicitNotChristmas)
+        {
+            tags.Remove("christmas");
         }
 
         if (!tags.Contains("kids"))
@@ -899,7 +942,7 @@ public sealed class RecommendationEngine
     }
 
     // A card and playback share one selection. Keep its explanation separate from the public response.
-    private const int MixVersion = 4;
+    private const int MixVersion = 5;
     private sealed record MixSnapshot(RecommendationMixResponse Mix, MixDebugReportDto Report, bool ChristmasActive, int Version);
     private readonly IReadOnlyList<Guid>? _moodHits;
 
@@ -1536,7 +1579,10 @@ public sealed class RecommendationEngine
 
             var tags = ResolveTags(audio.Tags, audio.Genres, null, albumInherited,
                 cfg.KidsGenres, cfg.ChristmasGenres, cfg.HalloweenGenres, cfg.SoundtrackGenres,
-                artistTags: artistTags);
+                artistTags: artistTags,
+                albumGenres: album?.Genres,
+                title: audio.Name,
+                albumTitle: audio.Album ?? album?.Name);
             var recency = ComputeRecencyScore(now, lastPlayed);
             var context = ComputeDayOfYearBoost(now, lastPlayed) + (isHalloweenBoost && tags.Contains("halloween") ? 0.15 : 0.0);
             var skipCount = earlySkips.GetValueOrDefault(audio.Id.ToString("N"), 0);
